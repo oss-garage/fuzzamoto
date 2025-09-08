@@ -85,6 +85,22 @@ impl BitcoinCoreTarget {
         config.args.push("-checkblockindex=100");
         config
     }
+
+    /// Like `TargetNode::from_path`, with extra bitcoind arguments, e.g. `-ipcbind=unix` for
+    /// scenarios that talk to the node over IPC (needs a `bitcoin-node` binary).
+    pub fn from_path_with_args(exe_path: &str, extra_args: &[&'static str]) -> Result<Self, String> {
+        let mut config = Self::base_config();
+        config.args.extend_from_slice(extra_args);
+
+        let node = Node::with_conf(exe_path, &config)
+            .map_err(|e| format!("Failed to start node: {e:?}"))?;
+
+        Ok(Self {
+            node,
+            listeners: Vec::new(),
+            time: u64::MAX,
+        })
+    }
 }
 
 /// Transport-independent implementation for `BitcoinCoreTarget`

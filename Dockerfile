@@ -136,10 +136,15 @@ WORKDIR /fuzzamoto/fuzzamoto-scenarios
 COPY ./fuzzamoto-scenarios/Cargo.toml .
 COPY ./fuzzamoto-scenarios/bin/ bin/
 COPY ./fuzzamoto-scenarios/rpcs.txt .
+COPY ./fuzzamoto-scenarios/build.rs .
+COPY ./fuzzamoto-scenarios/schema/ schema/
 
 WORKDIR /fuzzamoto
 COPY ./Cargo.toml .
 RUN mkdir .cargo && cargo vendor > .cargo/config
+
+# capnp for the ipc-mining scenario schemas (fuzzamoto-scenarios/build.rs)
+RUN apt-get install -y capnproto libcapnp-dev
 
 ENV BITCOIND_PATH=/bitcoin/build_fuzz/bin/bitcoind
 RUN cargo build --package fuzzamoto-scenarios --package fuzzamoto-cli \
