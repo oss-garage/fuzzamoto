@@ -4,8 +4,9 @@ use fuzzamoto_ir::{
     AddConnectionGenerator, AddTxToBlockGenerator, AddrRelayGenerator, AddrRelayV2Generator,
     AdvanceTimeGenerator, BlockGenerator, BlockTxnGenerator, BloomFilterAddGenerator,
     BloomFilterClearGenerator, BloomFilterLoadGenerator, CombineMutator, CompactBlockGenerator,
-    CompactFilterQueryGenerator, GetAddrGenerator, GetBlockTxnGenerator, GetCompactBlockGenerator,
-    GetDataGenerator, HeaderChainGenerator, HeaderGenerator, InputMutator, InventoryGenerator,
+    CompactFilterQueryGenerator, ErlayExpensiveSketchGenerator, ErlayMessageGenerator,
+    GetAddrGenerator, GetBlockTxnGenerator, GetCompactBlockGenerator, GetDataGenerator,
+    HeaderChainGenerator, HeaderGenerator, InputMutator, InventoryGenerator,
     LargeTxGenerator, LongChainGenerator, NonStandardSpendGenerator, OneParentOneChildGenerator,
     OperationMutator, Program, ReorgBlockGenerator, SendBlockGenerator, SendMessageGenerator,
     SingleTxGenerator, TipBlockGenerator, TxoGenerator, WitnessGenerator,
@@ -81,6 +82,9 @@ pub struct Instance<'a, EM> {
 }
 
 const AUX_BUFFER_SIZE: usize = 0x20000;
+
+/// Erlay generators only produce useful programs against a target built with the `erlay` feature.
+const ERLAY_WEIGHT: f32 = if cfg!(feature = "erlay") { 1.0 } else { 0.0 };
 
 fn log_weights<MT>(
     options: &FuzzerOptions,
@@ -349,7 +353,14 @@ where
             ),
             (
                 40.0,
-                IrGenerator::new(SendMessageGenerator::default(), rng.clone())
+                IrGenerator::new(
+                    if cfg!(feature = "erlay") {
+                        SendMessageGenerator::default_with_erlay()
+                    } else {
+                        SendMessageGenerator::default()
+                    },
+                    rng.clone()
+                )
             ),
             (50.0, IrGenerator::new(SingleTxGenerator, rng.clone())),
             (50.0, IrGenerator::new(LongChainGenerator, rng.clone())),
@@ -435,6 +446,21 @@ where
             (
                 50.0,
                 IrGenerator::new(AddConnectionGenerator::inbound(), rng.clone())
+            ),
+            (
+                ERLAY_WEIGHT * 20.0,
+                IrGenerator::new(
+                    AddConnectionGenerator::handshake_outbound_reconciliation(),
+                    rng.clone()
+                )
+            ),
+            (
+                ERLAY_WEIGHT * 100.0,
+                IrGenerator::new(ErlayMessageGenerator, rng.clone())
+            ),
+            (
+                ERLAY_WEIGHT * 10.0,
+                IrGenerator::new(ErlayExpensiveSketchGenerator, rng.clone())
             ),
         ];
         log_weights(

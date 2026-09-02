@@ -5,9 +5,10 @@ use fuzzamoto_ir::compiler::Compiler;
 use fuzzamoto_ir::{
     AddTxToBlockGenerator, AddrRelayGenerator, AddrRelayV2Generator, AdvanceTimeGenerator,
     BlockGenerator, BloomFilterAddGenerator, BloomFilterClearGenerator, BloomFilterLoadGenerator,
-    CompactFilterQueryGenerator, FullProgramContext, Generator, GetAddrGenerator,
-    GetBlockTxnGenerator, GetCompactBlockGenerator, GetDataGenerator, HeaderChainGenerator,
-    HeaderGenerator, InstructionContext, InventoryGenerator, LargeTxGenerator, LongChainGenerator,
+    CompactFilterQueryGenerator, ErlayExpensiveSketchGenerator, ErlayMessageGenerator,
+    FullProgramContext, Generator, GetAddrGenerator, GetBlockTxnGenerator,
+    GetCompactBlockGenerator, GetDataGenerator, HeaderChainGenerator, HeaderGenerator,
+    InstructionContext, InventoryGenerator, LargeTxGenerator, LongChainGenerator,
     NonStandardSpendGenerator, OneParentOneChildGenerator, Program, ProgramBuilder,
     SendBlockGenerator, SendMessageGenerator, SingleTxGenerator, TxoGenerator, WitnessGenerator,
 };
@@ -131,6 +132,10 @@ pub fn generate_ir(
                 "No generators matched the names provided".to_string(),
             ));
         }
+    } else {
+        // Expensive sketch boundaries are opt-in via `--generators` so default corpus generation
+        // isn't dominated by multi-second decoding.
+        generators.retain(|g| g.name() != "ErlayExpensiveSketchGenerator");
     }
 
     if generators.is_empty() {
@@ -195,7 +200,7 @@ pub fn generate_ir(
 }
 
 fn all_generators(context: &FullProgramContext) -> Vec<Box<dyn Generator<ThreadRng>>> {
-    vec![
+    let mut generators: Vec<Box<dyn Generator<ThreadRng>>> = vec![
         Box::new(AdvanceTimeGenerator::default()),
         Box::new(HeaderGenerator::new(context.headers.clone())),
         Box::new(HeaderChainGenerator::new(
@@ -211,7 +216,11 @@ fn all_generators(context: &FullProgramContext) -> Vec<Box<dyn Generator<ThreadR
         Box::new(InventoryGenerator),
         Box::new(SendBlockGenerator),
         Box::new(AddTxToBlockGenerator),
-        Box::new(SendMessageGenerator::default()),
+        Box::new(if cfg!(feature = "erlay") {
+            SendMessageGenerator::default_with_erlay()
+        } else {
+            SendMessageGenerator::default()
+        }),
         Box::new(WitnessGenerator::new()),
         Box::new(SingleTxGenerator),
         Box::new(OneParentOneChildGenerator),
@@ -227,7 +236,12 @@ fn all_generators(context: &FullProgramContext) -> Vec<Box<dyn Generator<ThreadR
         Box::new(GetAddrGenerator),
         Box::new(GetBlockTxnGenerator),
         Box::new(GetCompactBlockGenerator),
-    ]
+    ];
+    if cfg!(feature = "erlay") {
+        generators.push(Box::new(ErlayMessageGenerator));
+        generators.push(Box::new(ErlayExpensiveSketchGenerator));
+    }
+    generators
 }
 
 fn compile_ir_file(input: &PathBuf, output: &PathBuf) -> Result<()> {
