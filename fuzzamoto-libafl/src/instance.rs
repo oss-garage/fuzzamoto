@@ -5,8 +5,8 @@ use fuzzamoto_ir::{
     AdvanceTimeGenerator, BlockGenerator, BlockTxnGenerator, BloomFilterAddGenerator,
     BloomFilterClearGenerator, BloomFilterLoadGenerator, CombineMutator, CompactBlockGenerator,
     CompactFilterQueryGenerator, ErlayExpensiveSketchGenerator, ErlayMessageGenerator,
-    GetAddrGenerator, GetBlockTxnGenerator, GetCompactBlockGenerator, GetDataGenerator,
-    HeaderChainGenerator, HeaderGenerator, InputMutator, InventoryGenerator,
+    ErlayReconciliationGenerator, GetAddrGenerator, GetBlockTxnGenerator, GetCompactBlockGenerator,
+    GetDataGenerator, HeaderChainGenerator, HeaderGenerator, InputMutator, InventoryGenerator,
     LargeTxGenerator, LongChainGenerator, NonStandardSpendGenerator, OneParentOneChildGenerator,
     OperationMutator, Program, ReorgBlockGenerator, SendBlockGenerator, SendMessageGenerator,
     SingleTxGenerator, TipBlockGenerator, TxoGenerator, WitnessGenerator,
@@ -461,6 +461,13 @@ where
             (
                 ERLAY_WEIGHT * 10.0,
                 IrGenerator::new(ErlayExpensiveSketchGenerator, rng.clone())
+            ),
+            (
+                ERLAY_WEIGHT * 100.0,
+                IrGenerator::new(
+                    ErlayReconciliationGenerator::new(full_program_context.recon_links.clone()),
+                    rng.clone()
+                )
             ),
         ];
         log_weights(

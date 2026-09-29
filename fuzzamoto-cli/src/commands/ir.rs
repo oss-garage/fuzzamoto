@@ -6,9 +6,9 @@ use fuzzamoto_ir::{
     AddTxToBlockGenerator, AddrRelayGenerator, AddrRelayV2Generator, AdvanceTimeGenerator,
     BlockGenerator, BloomFilterAddGenerator, BloomFilterClearGenerator, BloomFilterLoadGenerator,
     CompactFilterQueryGenerator, ErlayExpensiveSketchGenerator, ErlayMessageGenerator,
-    FullProgramContext, Generator, GetAddrGenerator, GetBlockTxnGenerator,
-    GetCompactBlockGenerator, GetDataGenerator, HeaderChainGenerator, HeaderGenerator,
-    InstructionContext, InventoryGenerator, LargeTxGenerator, LongChainGenerator,
+    ErlayReconciliationGenerator, FullProgramContext, Generator, GetAddrGenerator,
+    GetBlockTxnGenerator, GetCompactBlockGenerator, GetDataGenerator, HeaderChainGenerator,
+    HeaderGenerator, InstructionContext, InventoryGenerator, LargeTxGenerator, LongChainGenerator,
     NonStandardSpendGenerator, OneParentOneChildGenerator, Program, ProgramBuilder,
     SendBlockGenerator, SendMessageGenerator, SingleTxGenerator, TxoGenerator, WitnessGenerator,
 };
@@ -240,6 +240,9 @@ fn all_generators(context: &FullProgramContext) -> Vec<Box<dyn Generator<ThreadR
     if cfg!(feature = "erlay") {
         generators.push(Box::new(ErlayMessageGenerator));
         generators.push(Box::new(ErlayExpensiveSketchGenerator));
+        generators.push(Box::new(ErlayReconciliationGenerator::new(
+            context.recon_links.clone(),
+        )));
     }
     generators
 }
