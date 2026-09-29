@@ -8,6 +8,7 @@ pub mod metadata;
 pub mod minimizers;
 pub mod mutators;
 pub mod operation;
+pub mod reconciliation;
 pub mod variable;
 
 use crate::errors::ProgramValidationError;
@@ -19,6 +20,7 @@ pub use metadata::*;
 pub use minimizers::*;
 pub use mutators::*;
 pub use operation::*;
+pub use reconciliation::ReconLink;
 
 pub use fuzzamoto::taproot::*;
 use rand::{RngCore, seq::IteratorRandom};
@@ -66,6 +68,9 @@ pub struct FullProgramContext {
     /// from them sent as one full `headers` message has less work than the node's anti-DoS
     /// threshold, i.e. starts a low-work headers sync
     pub low_work_headers: Vec<Header>,
+    /// Transaction reconciliation link negotiated on each pre-existing connection, indexed like
+    /// [`Operation::LoadConnection`]. `None` if reconciliation was not negotiated.
+    pub recon_links: Vec<Option<ReconLink>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]

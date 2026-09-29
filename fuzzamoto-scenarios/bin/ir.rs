@@ -393,12 +393,14 @@ where
         txos: Vec<fuzzamoto_ir::Txo>,
         headers: Vec<fuzzamoto_ir::Header>,
         low_work_headers: Vec<fuzzamoto_ir::Header>,
+        recon_links: Vec<Option<fuzzamoto_ir::ReconLink>>,
     ) -> Result<(), String> {
         let full_context = postcard::to_allocvec(&fuzzamoto_ir::FullProgramContext {
             context,
             txos,
             headers,
             low_work_headers,
+            recon_links,
         })
         .map_err(|e| e.to_string())?;
 
@@ -784,7 +786,19 @@ where
         let txos = Self::build_txos(&inner);
         let headers = Self::build_headers(&inner);
         let low_work_headers = Self::build_low_work_headers(&inner);
-        Self::dump_context(context, txos, headers, low_work_headers)?;
+        let recon_links: Vec<Option<fuzzamoto_ir::ReconLink>> = inner
+            .connections
+            .iter()
+            .map(|conn| {
+                conn.target_recon_salt()
+                    .map(|target_salt| fuzzamoto_ir::ReconLink {
+                        target_salt,
+                        target_initiates: conn.target_initiates_recon(),
+                    })
+            })
+            .collect();
+        log::info!("Target reconciliation links: {recon_links:?}");
+        Self::dump_context(context, txos, headers, low_work_headers, recon_links)?;
 
         #[cfg(any(feature = "oracle_netsplit", feature = "oracle_consensus"))]
         let second = Self::create_and_sync_second_target(args, &inner.target)?;
