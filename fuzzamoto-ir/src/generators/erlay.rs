@@ -8,10 +8,15 @@ use rand::{
 use crate::{
     Instruction, Operation, PerTestcaseMetadata, Program, ReconLink, Variable,
     generators::{Generator, GeneratorError, GeneratorResult, ProgramBuilder},
+    reconciliation::random_short_id,
 };
 
 const Q_PRECISION: u16 = 32_767;
-const MAX_RECONSET_SIZE: u16 = 3_000;
+const MAX_RECONSET_SIZE: u16 = if cfg!(feature = "erlay_collisions") {
+    8
+} else {
+    3_000
+};
 const MAX_SKETCH_CAPACITY: usize = 8_192;
 const BYTES_PER_SKETCH_CAPACITY: usize = 4;
 
@@ -101,7 +106,7 @@ fn reconcildiff<R: RngCore>(success: u8, count: usize, rng: &mut R) -> Vec<u8> {
     let mut payload = vec![success];
     payload.extend(compact_size(count));
     for _ in 0..count {
-        payload.extend_from_slice(&rng.next_u32().to_le_bytes());
+        payload.extend_from_slice(&random_short_id(rng).to_le_bytes());
     }
     payload
 }
@@ -221,10 +226,28 @@ impl<R: RngCore> Generator<R> for ErlayMessageGenerator {
         }
         let connection = builder.get_or_create_random_connection(rng).index;
 
-        let set_sizes = [0, 1, 2, 2_999, 3_000, 3_001, u16::MAX];
+        let set_sizes = [
+            0,
+            1,
+            2,
+            MAX_RECONSET_SIZE - 1,
+            MAX_RECONSET_SIZE,
+            MAX_RECONSET_SIZE + 1,
+            u16::MAX,
+        ];
         let q_values = [0, 1, 8_191, 8_192, Q_PRECISION, Q_PRECISION + 1, u16::MAX];
         let capacities = [0, 1, 2, 53, 54, 55, 255, 256, 257, 2_999, 3_000, 3_001];
-        let short_id_counts = [0, 1, 2, 53, 54, 55, 2_999, 3_000, 3_001];
+        let short_id_counts = [
+            0,
+            1,
+            2,
+            53,
+            54,
+            55,
+            usize::from(MAX_RECONSET_SIZE - 1),
+            usize::from(MAX_RECONSET_SIZE),
+            usize::from(MAX_RECONSET_SIZE + 1),
+        ];
 
         match rng.gen_range(0..8) {
             0 => append_raw_message(
@@ -384,7 +407,7 @@ impl ErlayReconciliationGenerator {
             builder
                 .append(Instruction {
                     inputs: vec![mut_set.index],
-                    operation: Operation::AddShortIdToReconSet(rng.r#gen()),
+                    operation: Operation::AddShortIdToReconSet(random_short_id(rng)),
                 })
                 .expect("Adding a short id to a reconciliation set should succeed");
         }

@@ -408,9 +408,15 @@ impl<R: RngCore, M: OperationByteMutator> Mutator<R> for OperationMutator<M> {
                 Operation::SendHeaderChain { count, time_step }
             }
             Operation::AddShortIdToReconSet(short_id) => Operation::AddShortIdToReconSet(
-                *[0, 1, u32::MAX, short_id.wrapping_add(1), rng.r#gen()]
-                    .choose(rng)
-                    .unwrap(),
+                *[
+                    0,
+                    1,
+                    u32::MAX,
+                    short_id.wrapping_add(1),
+                    crate::reconciliation::random_short_id(rng),
+                ]
+                .choose(rng)
+                .unwrap(),
             ),
             Operation::BuildReconSketch {
                 target_salt,
