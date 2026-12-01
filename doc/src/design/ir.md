@@ -255,6 +255,7 @@ containing the correctly serialized transactions `v15` and `v30`.
 | `SendTx` | Sends a `tx` message. |
 | `SendTxNoWit` | Sends a `tx` message without witness data. |
 | `SendHeader` | Sends a `header` message. |
+| `SendHeaderChain` | Builds a deterministic chain of headers on top of a header and sends them in a single `headers` message, outputting the last header. |
 | `SendBlock` | Sends a `block` message. |
 | `SendBlockNoWit`| Sends a `block` message without witness data. |
 | `SendGetCFilters`| Sends a `getcfilters` message. |
@@ -296,6 +297,10 @@ fuzzing campaign. The following generators are available:
   `SendGetCFHeaders` and `SendGetCFCheckpt` instructions
 - `BlockGenerator`: Generates instructions to build a block
 - `HeaderGenerator`: Generates instructions to build a header
+- `HeaderChainGenerator`: Generates `SendHeaderChain` instructions to send a
+  multi-message chain of headers (optionally replaying it from the start),
+  exercising both regular and low-work headers sync (presync and redownload
+  phases)
 - `AddTxToBlockGenerator`: Generates instructions to add a transaction to a
   block
 - `CompactBlockGenerator`: Generates instructions to build and send a compact
