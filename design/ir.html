@@ -381,6 +381,7 @@ containing the correctly serialized transactions <code>v15</code> and <code>v30<
 <tr><td align="left"><code>SendTx</code></td><td align="left">Sends a <code>tx</code> message.</td></tr>
 <tr><td align="left"><code>SendTxNoWit</code></td><td align="left">Sends a <code>tx</code> message without witness data.</td></tr>
 <tr><td align="left"><code>SendHeader</code></td><td align="left">Sends a <code>header</code> message.</td></tr>
+<tr><td align="left"><code>SendHeaderChain</code></td><td align="left">Builds a deterministic chain of headers on top of a header and sends them in a single <code>headers</code> message, outputting the last header.</td></tr>
 <tr><td align="left"><code>SendBlock</code></td><td align="left">Sends a <code>block</code> message.</td></tr>
 <tr><td align="left"><code>SendBlockNoWit</code></td><td align="left">Sends a <code>block</code> message without witness data.</td></tr>
 <tr><td align="left"><code>SendGetCFilters</code></td><td align="left">Sends a <code>getcfilters</code> message.</td></tr>
@@ -421,6 +422,10 @@ instructions</li>
 <code>SendGetCFHeaders</code> and <code>SendGetCFCheckpt</code> instructions</li>
 <li><code>BlockGenerator</code>: Generates instructions to build a block</li>
 <li><code>HeaderGenerator</code>: Generates instructions to build a header</li>
+<li><code>HeaderChainGenerator</code>: Generates <code>SendHeaderChain</code> instructions to send a
+multi-message chain of headers (optionally replaying it from the start),
+exercising both regular and low-work headers sync (presync and redownload
+phases)</li>
 <li><code>AddTxToBlockGenerator</code>: Generates instructions to add a transaction to a
 block</li>
 <li><code>CompactBlockGenerator</code>: Generates instructions to build and send a compact
