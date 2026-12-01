@@ -138,6 +138,13 @@ COPY ./target-patches/bitcoin-core-aggressive-rng.patch bitcoin/
 RUN cd bitcoin/ && \
       git apply bitcoin-core-aggressive-rng.patch
 
+# Optional extra target patch from target-patches/, e.g. for specialized campaigns
+ARG EXTRA_TARGET_PATCH=""
+COPY ./target-patches/ /target-patches/
+RUN if [ -n "${EXTRA_TARGET_PATCH}" ]; then \
+      cd bitcoin/ && git apply "/target-patches/${EXTRA_TARGET_PATCH}"; \
+    fi
+
 RUN . /san-flags.sh && set -- && \
     [ -z "$SAN_CFLAGS" ] || set -- -DCMAKE_C_FLAGS="$SAN_CFLAGS" -DCMAKE_CXX_FLAGS="$SAN_CXXFLAGS"; \
     cd bitcoin/ && cmake -B build_fuzz \
