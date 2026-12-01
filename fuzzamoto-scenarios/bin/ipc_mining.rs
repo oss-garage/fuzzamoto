@@ -1,7 +1,7 @@
 use fuzzamoto::{
     fuzzamoto_main,
-    scenarios::{IgnoredCharacterization, Scenario, ScenarioInput, ScenarioResult},
-    targets::{BitcoinCoreTarget, Target},
+    scenarios::{Scenario, ScenarioInput, ScenarioResult},
+    targets::{BitcoinCoreTarget, TargetNode},
 };
 use arbitrary::{Arbitrary, Unstructured};
 use capnp_rpc::{RpcSystem, twoparty, rpc_twoparty_capnp};
@@ -22,7 +22,10 @@ pub mod mining_capnp {
     include!(concat!(env!("OUT_DIR"), "/mining_capnp.rs"));
 }
 pub mod proxy_capnp {
-    include!(concat!(env!("OUT_DIR"), "/proxy_capnp.rs"));
+    include!(concat!(env!("OUT_DIR"), "/mp/proxy_capnp.rs"));
+}
+pub mod rpc_capnp {
+    include!(concat!(env!("OUT_DIR"), "/rpc_capnp.rs"));
 }
 
 pub struct BitcoinMiningClient {
@@ -109,6 +112,9 @@ impl BitcoinMiningClient {
 
     pub async fn create_new_block(&self, use_mempool: bool, block_reserved_weight: u64) -> Result<BlockTemplateClient, Box<dyn std::error::Error>> {
         let mut request = self.mining.create_new_block_request();
+        let mut context = request.get().init_context();
+        context.set_thread(self.thread.clone());
+        context.set_callback_thread(self.thread.clone());
         let mut options = request.get().init_options();
         options.set_use_mempool(use_mempool);
         options.set_block_reserved_weight(block_reserved_weight);
@@ -125,6 +131,9 @@ impl BitcoinMiningClient {
 
     pub async fn check_block(&self, block_data: &[u8], check_merkle_root: bool, check_pow: bool) -> Result<(bool, String, String), Box<dyn std::error::Error>> {
         let mut request = self.mining.check_block_request();
+        let mut context = request.get().init_context();
+        context.set_thread(self.thread.clone());
+        context.set_callback_thread(self.thread.clone());
         request.get().set_block(block_data);
 
         let mut options = request.get().init_options();
@@ -194,31 +203,21 @@ impl BlockTemplateClient {
         Ok(sigops)
     }
 
-    pub async fn get_coinbase_tx(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    /// getCoinbaseTx returns a CoinbaseTx struct since Bitcoin Core 31; return its byte
+    /// fields (scriptSig prefix, witness, required outputs) for the value pool.
+    pub async fn get_coinbase_tx(&self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
         let mut request = self.template.get_coinbase_tx_request();
         let mut context = request.get().init_context();
         context.set_thread(self.thread.clone());
         context.set_callback_thread(self.thread.clone());
         let response = request.send().promise.await?;
-        Ok(response.get()?.get_result()?.to_vec())
-    }
-
-    pub async fn get_coinbase_commitment(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let mut request = self.template.get_coinbase_commitment_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        Ok(response.get()?.get_result()?.to_vec())
-    }
-
-    pub async fn get_witness_commitment_index(&self) -> Result<i32, Box<dyn std::error::Error>> {
-        let mut request = self.template.get_witness_commitment_index_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        Ok(response.get()?.get_result())
+        let tx = response.get()?.get_result()?;
+        let mut parts = vec![tx.get_script_sig_prefix()?.to_vec(), tx.get_witness()?.to_vec()];
+        let outputs = tx.get_required_outputs()?;
+        for i in 0..outputs.len() {
+            parts.push(outputs.get(i)?.to_vec());
+        }
+        Ok(parts)
     }
 
     pub async fn get_coinbase_merkle_path(&self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
@@ -274,8 +273,6 @@ enum IpcOperation {
     GetTxFees,
     GetTxSigops,
     GetCoinbaseTx,
-    GetCoinbaseCommitment,
-    GetWitnessCommitmentIndex,
     GetCoinbaseMerklePath,
     SubmitSolution {
         version: ParamSource<u32>,
@@ -302,7 +299,6 @@ struct IpcParamPool {
     bools: Vec<bool>,
     u32s: Vec<u32>,
     u64s: Vec<u64>,
-    i32s: Vec<i32>,
     i64s: Vec<i64>,
     bytes: Vec<Vec<u8>>,
     hashes: Vec<Vec<u8>>,
@@ -314,7 +310,6 @@ impl IpcParamPool {
             bools: Vec::new(),
             u32s: Vec::new(),
             u64s: Vec::new(),
-            i32s: Vec::new(),
             i64s: Vec::new(),
             bytes: Vec::new(),
             hashes: Vec::new(),
@@ -322,10 +317,7 @@ impl IpcParamPool {
     }
 
     fn add_bool(&mut self, value: bool) { self.bools.push(value); }
-    fn add_u32(&mut self, value: u32) { self.u32s.push(value); }
     fn add_u64(&mut self, value: u64) { self.u64s.push(value); }
-    fn add_i32(&mut self, value: i32) { self.i32s.push(value); }
-    fn add_i64(&mut self, value: i64) { self.i64s.push(value); }
     fn add_hash(&mut self, hash: Vec<u8>) { self.hashes.push(hash); }
     fn add_bytes(&mut self, bytes: Vec<u8>) { self.bytes.push(bytes); }
     fn add_fee_list(&mut self, fees: Vec<i64>) { self.i64s.extend(fees); }
@@ -387,9 +379,9 @@ struct IpcMiningScenario {
     client: BitcoinMiningClient,
 }
 
-impl<'a> Scenario<'a, TestCase, IgnoredCharacterization> for IpcMiningScenario {
+impl<'a> Scenario<'a, TestCase> for IpcMiningScenario {
     fn new(args: &[String]) -> Result<Self, String> {
-        let target = BitcoinCoreTarget::from_path(&args[1])?;
+        let target = BitcoinCoreTarget::from_path_with_args(&args[1], &["-ipcbind=unix"])?;
         let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
         let socket_path = target.node.workdir().join("regtest").join("node.sock");
 
@@ -416,7 +408,7 @@ impl<'a> Scenario<'a, TestCase, IgnoredCharacterization> for IpcMiningScenario {
         })
     }
 
-    fn run(&mut self, input: TestCase) -> ScenarioResult<IgnoredCharacterization> {
+    fn run(&mut self, input: TestCase) -> ScenarioResult {
         self.rt.block_on(async {
             let local = tokio::task::LocalSet::new();
             local.run_until(async {
@@ -489,22 +481,10 @@ impl<'a> Scenario<'a, TestCase, IgnoredCharacterization> for IpcMiningScenario {
                         }
                         IpcOperation::GetCoinbaseTx => {
                             if let Some(ref template) = active_template {
-                                if let Ok(coinbase) = template.get_coinbase_tx().await {
-                                    self.param_pool.add_bytes(coinbase);
-                                }
-                            }
-                        }
-                        IpcOperation::GetCoinbaseCommitment => {
-                            if let Some(ref template) = active_template {
-                                if let Ok(commitment) = template.get_coinbase_commitment().await {
-                                    self.param_pool.add_bytes(commitment);
-                                }
-                            }
-                        }
-                        IpcOperation::GetWitnessCommitmentIndex => {
-                            if let Some(ref template) = active_template {
-                                if let Ok(index) = template.get_witness_commitment_index().await {
-                                    self.param_pool.add_i32(index);
+                                if let Ok(parts) = template.get_coinbase_tx().await {
+                                    for part in parts {
+                                        self.param_pool.add_bytes(part);
+                                    }
                                 }
                             }
                         }
@@ -537,7 +517,7 @@ impl<'a> Scenario<'a, TestCase, IgnoredCharacterization> for IpcMiningScenario {
             return ScenarioResult::Fail(format!("Target died: {}", e));
         }
 
-        ScenarioResult::Ok(IgnoredCharacterization)
+        ScenarioResult::Ok
     }
 }
 
