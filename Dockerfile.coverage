@@ -108,8 +108,11 @@ WORKDIR /fuzzamoto
 COPY ./Cargo.toml .
 RUN mkdir .cargo && cargo vendor > .cargo/config
 
+# Optional extra Cargo features for scenario-ir / fuzzamoto-cli (e.g. erlay, erlay_collisions, v2transport)
+ARG EXTRA_FEATURES=""
 ENV BITCOIND_PATH=/bitcoin/build_fuzz_cov/bin/bitcoind
-RUN cargo build -p fuzzamoto-scenarios --bins -p fuzzamoto-cli --verbose --features "reproduce,coverage" --release
+RUN cargo build -p fuzzamoto-scenarios --bins -p fuzzamoto-cli --verbose \
+      --features "reproduce,coverage${EXTRA_FEATURES:+,${EXTRA_FEATURES}}" --release
 
 ENV LLVM_V=${LLVM_V}
 
