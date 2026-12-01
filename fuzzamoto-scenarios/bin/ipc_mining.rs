@@ -1,13 +1,31 @@
+//! Fuzz Bitcoin Core's IPC Mining interface (`-ipcbind=unix`, `bitcoin-node`).
+//!
+//! An input is a list of steps. Each step calls one Mining or BlockTemplate method, on one
+//! of two client threads, either waiting for the result or leaving it running in the
+//! background, so that waits overlap with destroy(), interrupt() and submitSolution()
+//! calls from the other thread. Up to `MAX_TEMPLATES` templates are kept; destroyed
+//! templates stay in the list, so later calls reach a destroyed template.
+//!
+//! Besides the node crashing, the scenario fails when:
+//! - a waitNext or waitTipChanged call takes longer than its timeout plus `WAIT_SLACK`
+//!   (all timeouts are bounded: 0-50 ms, or 0, negative, -inf or NaN), or
+//! - a call is still running `CALL_LIMIT` after it was started or joined.
+
 use fuzzamoto::{
     fuzzamoto_main,
     scenarios::{Scenario, ScenarioInput, ScenarioResult},
     targets::{BitcoinCoreTarget, TargetNode},
 };
 use arbitrary::{Arbitrary, Unstructured};
-use capnp_rpc::{RpcSystem, twoparty, rpc_twoparty_capnp};
+use capnp_rpc::{RpcSystem, rpc_twoparty_capnp, twoparty};
+use futures::FutureExt;
+use std::{
+    future::Future,
+    pin::Pin,
+    time::{Duration, Instant},
+};
 use tokio::net::UnixStream;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use futures::FutureExt;
 
 pub mod common_capnp {
     include!(concat!(env!("OUT_DIR"), "/common_capnp.rs"));
@@ -28,225 +46,285 @@ pub mod rpc_capnp {
     include!(concat!(env!("OUT_DIR"), "/rpc_capnp.rs"));
 }
 
-pub struct BitcoinMiningClient {
-    mining: mining_capnp::mining::Client,
-    thread: proxy_capnp::thread::Client,
-    _rpc_handle: tokio::task::JoinHandle<()>,
+/// Steps per input that are executed; the rest are ignored. Bounds the run time, since
+/// each wait can take up to 50 ms.
+const MAX_STEPS: usize = 32;
+/// Templates kept at once (created by createNewBlock or waitNext).
+const MAX_TEMPLATES: usize = 8;
+/// How much longer than its timeout a wait may take. Calls on the same client thread
+/// run one after another, so a wait can queue behind up to MAX_STEPS 50 ms waits.
+const WAIT_SLACK: Duration = Duration::from_millis(2500);
+/// How long a call may still be running after it is started (foreground) or joined
+/// (background) before the scenario reports a hang.
+const CALL_LIMIT: Duration = Duration::from_secs(5);
+
+type Mining = mining_capnp::mining::Client;
+type Template = mining_capnp::block_template::Client;
+type Thread = proxy_capnp::thread::Client;
+type Call = Pin<Box<dyn Future<Output = Outcome>>>;
+
+/// Result of one call, as far as the scenario cares.
+enum Outcome {
+    Nothing,
+    Bool(bool),
+    Bytes(Vec<Vec<u8>>),
+    I64s(Vec<i64>),
+    Tip(Vec<u8>),
+    Template(Template),
+    /// A wait took longer than its timeout allows.
+    Late(String),
 }
 
-impl BitcoinMiningClient {
-    pub async fn connect(socket_path: &str) -> Result<Self, Box<dyn std::error::Error>> {
-        let stream = UnixStream::connect(socket_path).await?;
-        let (reader, writer) = stream.into_split();
-        let reader = reader.compat();
-        let writer = writer.compat_write();
+fn outcome(r: Result<Outcome, capnp::Error>, what: &str) -> Outcome {
+    r.unwrap_or_else(|e| {
+        log::info!("{what}: {e}");
+        Outcome::Nothing
+    })
+}
 
-        let rpc_network = twoparty::VatNetwork::new(
-            reader,
-            writer,
-            rpc_twoparty_capnp::Side::Client,
-            Default::default(),
-        );
+/// Wait timeouts in milliseconds, always bounded. Zero, negative, -inf and NaN are
+/// edge cases bitcoin#36940 handles (negative and NaN hit an Assume before it).
+#[derive(Arbitrary, Debug, Clone, Copy)]
+enum Timeout {
+    Zero,
+    Negative,
+    NegInfinity,
+    NaN,
+    Millis(u8),
+}
 
-        let mut rpc_system = RpcSystem::new(Box::new(rpc_network), None);
-        let init_client: init_capnp::init::Client = rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
-        let rpc_handle = tokio::task::spawn_local(rpc_system.map(|_| ()));
-
-        let construct_req = init_client.construct_request();
-        let construct_response = construct_req.send().promise.await?;
-        let thread_map = construct_response.get()?.get_thread_map()?;
-
-        let mut thread_req = thread_map.make_thread_request();
-        thread_req.get().set_name("main");
-        let thread_response = thread_req.send().promise.await?;
-        let thread = thread_response.get()?.get_result()?;
-
-        let mut mining_request = init_client.make_mining_request();
-        let mut context = mining_request.get().init_context();
-        context.set_thread(thread.clone());
-        context.set_callback_thread(thread.clone());
-        let mining_response = mining_request.send().promise.await?;
-        let mining = mining_response.get()?.get_result()?;
-
-        Ok(Self {
-            mining,
-            thread,
-            _rpc_handle: rpc_handle,
-        })
-    }
-
-    pub async fn is_test_chain(&self) -> Result<bool, Box<dyn std::error::Error>> {
-        let mut request = self.mining.is_test_chain_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        Ok(response.get()?.get_result())
-    }
-
-    pub async fn is_initial_block_download(&self) -> Result<bool, Box<dyn std::error::Error>> {
-        let mut request = self.mining.is_initial_block_download_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        Ok(response.get()?.get_result())
-    }
-
-    pub async fn get_tip(&self) -> Result<Option<(i32, Vec<u8>)>, Box<dyn std::error::Error>> {
-        let mut request = self.mining.get_tip_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-
-        if response.get()?.get_has_result() {
-            let tip = response.get()?.get_result()?;
-            let height = tip.get_height();
-            let hash = tip.get_hash()?.to_vec();
-            Ok(Some((height, hash)))
-        } else {
-            Ok(None)
+impl Timeout {
+    fn millis(self) -> f64 {
+        match self {
+            Timeout::Zero => 0.0,
+            Timeout::Negative => -1.0,
+            Timeout::NegInfinity => f64::NEG_INFINITY,
+            Timeout::NaN => f64::NAN,
+            Timeout::Millis(m) => (m % 51) as f64,
         }
     }
-
-    pub async fn create_new_block(&self, use_mempool: bool, block_reserved_weight: u64) -> Result<BlockTemplateClient, Box<dyn std::error::Error>> {
-        let mut request = self.mining.create_new_block_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let mut options = request.get().init_options();
-        options.set_use_mempool(use_mempool);
-        options.set_block_reserved_weight(block_reserved_weight);
-        options.set_coinbase_output_max_additional_sigops(400);
-
-        let response = request.send().promise.await?;
-        let template = response.get()?.get_result()?;
-
-        Ok(BlockTemplateClient {
-            template,
-            thread: self.thread.clone(),
-        })
-    }
-
-    pub async fn check_block(&self, block_data: &[u8], check_merkle_root: bool, check_pow: bool) -> Result<(bool, String, String), Box<dyn std::error::Error>> {
-        let mut request = self.mining.check_block_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        request.get().set_block(block_data);
-
-        let mut options = request.get().init_options();
-        options.set_check_merkle_root(check_merkle_root);
-        options.set_check_pow(check_pow);
-
-        let response = request.send().promise.await?;
-        let result = response.get()?;
-
-        let is_valid = result.get_result();
-        let reason = result.get_reason()?.to_string().unwrap();
-        let debug = result.get_debug()?.to_string().unwrap();
-
-        Ok((is_valid, reason, debug))
+    fn bound(self) -> Duration {
+        match self {
+            Timeout::Millis(m) => Duration::from_millis((m % 51) as u64),
+            _ => Duration::ZERO,
+        }
     }
 }
 
-pub struct BlockTemplateClient {
-    template: mining_capnp::block_template::Client,
-    thread: proxy_capnp::thread::Client,
+async fn timed(what: &'static str, timeout: Timeout, call: Call) -> Outcome {
+    let start = Instant::now();
+    let out = call.await;
+    let elapsed = start.elapsed();
+    if elapsed > timeout.bound() + WAIT_SLACK {
+        return Outcome::Late(format!(
+            "{what} with timeout {timeout:?} ({} ms) took {elapsed:?}",
+            timeout.millis()
+        ));
+    }
+    out
 }
 
-impl BlockTemplateClient {
-    pub async fn get_block_header(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let mut request = self.template.get_block_header_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        Ok(response.get()?.get_result()?.to_vec())
-    }
-
-    pub async fn get_block(&self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let mut request = self.template.get_block_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        Ok(response.get()?.get_result()?.to_vec())
-    }
-
-    pub async fn get_tx_fees(&self) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
-        let mut request = self.template.get_tx_fees_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        let fees_list = response.get()?.get_result()?;
-        let mut fees = Vec::new();
-        for i in 0..fees_list.len() {
-            fees.push(fees_list.get(i));
-        }
-        Ok(fees)
-    }
-
-    pub async fn get_tx_sigops(&self) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
-        let mut request = self.template.get_tx_sigops_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        let sigops_list = response.get()?.get_result()?;
-        let mut sigops = Vec::new();
-        for i in 0..sigops_list.len() {
-            sigops.push(sigops_list.get(i));
-        }
-        Ok(sigops)
-    }
-
-    /// getCoinbaseTx returns a CoinbaseTx struct since Bitcoin Core 31; return its byte
-    /// fields (scriptSig prefix, witness, required outputs) for the value pool.
-    pub async fn get_coinbase_tx(&self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
-        let mut request = self.template.get_coinbase_tx_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        let tx = response.get()?.get_result()?;
-        let mut parts = vec![tx.get_script_sig_prefix()?.to_vec(), tx.get_witness()?.to_vec()];
-        let outputs = tx.get_required_outputs()?;
-        for i in 0..outputs.len() {
-            parts.push(outputs.get(i)?.to_vec());
-        }
-        Ok(parts)
-    }
-
-    pub async fn get_coinbase_merkle_path(&self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
-        let mut request = self.template.get_coinbase_merkle_path_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        let response = request.send().promise.await?;
-        let path_list = response.get()?.get_result()?;
-        let mut path = Vec::new();
-        for i in 0..path_list.len() {
-            path.push(path_list.get(i)?.to_vec());
-        }
-        Ok(path)
-    }
-
-    pub async fn submit_solution(&self, version: u32, timestamp: u32, nonce: u32, coinbase: &[u8]) -> Result<bool, Box<dyn std::error::Error>> {
-        let mut request = self.template.submit_solution_request();
-        let mut context = request.get().init_context();
-        context.set_thread(self.thread.clone());
-        context.set_callback_thread(self.thread.clone());
-        request.get().set_version(version);
-        request.get().set_timestamp(timestamp);
-        request.get().set_nonce(nonce);
-        request.get().set_coinbase(coinbase);
-        let response = request.send().promise.await?;
-        Ok(response.get()?.get_result())
-    }
+macro_rules! context {
+    ($req:expr, $thread:expr) => {{
+        let mut c = $req.get().init_context();
+        c.set_thread($thread.clone());
+        c.set_callback_thread($thread.clone());
+    }};
 }
+
+// --- Mining calls ---
+
+async fn is_test_chain(m: Mining, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = m.is_test_chain_request();
+    context!(req, t);
+    Ok(Outcome::Bool(req.send().promise.await?.get()?.get_result()))
+}
+
+async fn is_initial_block_download(m: Mining, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = m.is_initial_block_download_request();
+    context!(req, t);
+    Ok(Outcome::Bool(req.send().promise.await?.get()?.get_result()))
+}
+
+async fn get_tip(m: Mining, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = m.get_tip_request();
+    context!(req, t);
+    let resp = req.send().promise.await?;
+    let r = resp.get()?;
+    if !r.get_has_result() {
+        return Ok(Outcome::Nothing);
+    }
+    Ok(Outcome::Tip(r.get_result()?.get_hash()?.to_vec()))
+}
+
+async fn wait_tip_changed(
+    m: Mining,
+    t: Thread,
+    tip: Vec<u8>,
+    timeout: Timeout,
+) -> Result<Outcome, capnp::Error> {
+    let mut req = m.wait_tip_changed_request();
+    context!(req, t);
+    req.get().set_current_tip(&tip);
+    req.get().set_timeout(timeout.millis());
+    let resp = req.send().promise.await?;
+    Ok(Outcome::Tip(resp.get()?.get_result()?.get_hash()?.to_vec()))
+}
+
+async fn create_new_block(
+    m: Mining,
+    t: Thread,
+    use_mempool: bool,
+    block_reserved_weight: u64,
+) -> Result<Outcome, capnp::Error> {
+    let mut req = m.create_new_block_request();
+    context!(req, t);
+    {
+        let mut o = req.get().init_options();
+        o.set_use_mempool(use_mempool);
+        o.set_block_reserved_weight(block_reserved_weight);
+        o.set_coinbase_output_max_additional_sigops(400);
+    }
+    // cooldown = true waits until IBD ends, which on this regtest chain (no block in the
+    // past day) is forever, by design (see createNewBlock in src/node/interfaces.cpp).
+    // Only interrupt() ends that wait, and interrupt() waking just one of several waits
+    // is a known bug (bitcoin#36097 removes it), so the fuzzer would mostly find that.
+    req.get().set_cooldown(false);
+    let resp = req.send().promise.await?;
+    Ok(Outcome::Template(resp.get()?.get_result()?))
+}
+
+async fn check_block(
+    m: Mining,
+    t: Thread,
+    block: Vec<u8>,
+    check_merkle_root: bool,
+    check_pow: bool,
+) -> Result<Outcome, capnp::Error> {
+    let mut req = m.check_block_request();
+    context!(req, t);
+    req.get().set_block(&block);
+    {
+        let mut o = req.get().init_options();
+        o.set_check_merkle_root(check_merkle_root);
+        o.set_check_pow(check_pow);
+    }
+    Ok(Outcome::Bool(req.send().promise.await?.get()?.get_result()))
+}
+
+async fn submit_block(m: Mining, t: Thread, block: Vec<u8>) -> Result<Outcome, capnp::Error> {
+    let mut req = m.submit_block_request();
+    context!(req, t);
+    req.get().set_block(&block);
+    Ok(Outcome::Bool(req.send().promise.await?.get()?.get_result()))
+}
+
+async fn interrupt(m: Mining) -> Result<Outcome, capnp::Error> {
+    m.interrupt_request().send().promise.await?;
+    Ok(Outcome::Nothing)
+}
+
+// --- BlockTemplate calls ---
+
+async fn destroy(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = b.destroy_request();
+    context!(req, t);
+    req.send().promise.await?;
+    Ok(Outcome::Nothing)
+}
+
+async fn get_block_header(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = b.get_block_header_request();
+    context!(req, t);
+    let resp = req.send().promise.await?;
+    Ok(Outcome::Bytes(vec![resp.get()?.get_result()?.to_vec()]))
+}
+
+async fn get_block(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = b.get_block_request();
+    context!(req, t);
+    let resp = req.send().promise.await?;
+    Ok(Outcome::Bytes(vec![resp.get()?.get_result()?.to_vec()]))
+}
+
+async fn get_tx_fees(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = b.get_tx_fees_request();
+    context!(req, t);
+    let resp = req.send().promise.await?;
+    Ok(Outcome::I64s(resp.get()?.get_result()?.iter().collect()))
+}
+
+async fn get_tx_sigops(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = b.get_tx_sigops_request();
+    context!(req, t);
+    let resp = req.send().promise.await?;
+    Ok(Outcome::I64s(resp.get()?.get_result()?.iter().collect()))
+}
+
+/// getCoinbaseTx returns a CoinbaseTx struct; its byte fields go into the value pool.
+async fn get_coinbase_tx(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = b.get_coinbase_tx_request();
+    context!(req, t);
+    let resp = req.send().promise.await?;
+    let tx = resp.get()?.get_result()?;
+    let mut parts = vec![tx.get_script_sig_prefix()?.to_vec(), tx.get_witness()?.to_vec()];
+    for out in tx.get_required_outputs()?.iter() {
+        parts.push(out?.to_vec());
+    }
+    Ok(Outcome::Bytes(parts))
+}
+
+async fn get_coinbase_merkle_path(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
+    let mut req = b.get_coinbase_merkle_path_request();
+    context!(req, t);
+    let resp = req.send().promise.await?;
+    let mut path = Vec::new();
+    for h in resp.get()?.get_result()?.iter() {
+        path.push(h?.to_vec());
+    }
+    Ok(Outcome::Bytes(path))
+}
+
+async fn submit_solution(
+    b: Template,
+    t: Thread,
+    version: u32,
+    timestamp: u32,
+    nonce: u32,
+    coinbase: Vec<u8>,
+) -> Result<Outcome, capnp::Error> {
+    let mut req = b.submit_solution_request();
+    context!(req, t);
+    req.get().set_version(version);
+    req.get().set_timestamp(timestamp);
+    req.get().set_nonce(nonce);
+    req.get().set_coinbase(&coinbase);
+    Ok(Outcome::Bool(req.send().promise.await?.get()?.get_result()))
+}
+
+async fn wait_next(
+    b: Template,
+    t: Thread,
+    timeout: Timeout,
+    fee_threshold: i64,
+) -> Result<Outcome, capnp::Error> {
+    let mut req = b.wait_next_request();
+    context!(req, t);
+    {
+        let mut o = req.get().init_options();
+        o.set_timeout(timeout.millis());
+        o.set_fee_threshold(fee_threshold);
+    }
+    let resp = req.send().promise.await?;
+    Ok(Outcome::Template(resp.get()?.get_result()?))
+}
+
+async fn interrupt_wait(b: Template) -> Result<Outcome, capnp::Error> {
+    b.interrupt_wait_request().send().promise.await?;
+    Ok(Outcome::Nothing)
+}
+
+// --- Input ---
 
 #[derive(Arbitrary, Debug)]
 enum ParamSource<T> {
@@ -255,19 +333,30 @@ enum ParamSource<T> {
 }
 
 #[derive(Arbitrary, Debug)]
-enum IpcOperation {
+enum Op {
     IsTestChain,
     IsInitialBlockDownload,
     GetTip,
+    WaitTipChanged {
+        tip: ParamSource<Vec<u8>>,
+        timeout: Timeout,
+    },
     CreateNewBlock {
         use_mempool: ParamSource<bool>,
-        block_reserved_weight: ParamSource<u64>
+        block_reserved_weight: ParamSource<u64>,
     },
     CheckBlock {
         block_data: ParamSource<Vec<u8>>,
         check_merkle_root: ParamSource<bool>,
         check_pow: ParamSource<bool>,
     },
+    SubmitBlock {
+        block_data: ParamSource<Vec<u8>>,
+    },
+    Interrupt,
+    // The ops below act on template `slot % templates.len()` and are skipped when there
+    // are no templates.
+    Destroy,
     GetBlockHeader,
     GetBlock,
     GetTxFees,
@@ -280,22 +369,45 @@ enum IpcOperation {
         nonce: ParamSource<u32>,
         coinbase: ParamSource<Vec<u8>>,
     },
+    WaitNext {
+        timeout: Timeout,
+        fee_threshold: ParamSource<i64>,
+    },
+    InterruptWait,
+    /// Drop the client's reference to the template (releases the capability, unlike
+    /// destroy()).
+    DropTemplate,
+    /// Wait for all background calls.
+    Join,
 }
 
-#[derive(Arbitrary)]
+#[derive(Arbitrary, Debug)]
+struct Step {
+    op: Op,
+    /// Template slot for template ops.
+    slot: u8,
+    /// Which of the two client threads makes the call.
+    thread: bool,
+    /// Leave the call running and continue with the next step.
+    background: bool,
+}
+
 struct TestCase {
-    operations: Vec<IpcOperation>,
+    steps: Vec<Step>,
 }
 
 impl ScenarioInput<'_> for TestCase {
     fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let mut unstructured = Unstructured::new(bytes);
-        let operations = Vec::arbitrary(&mut unstructured).map_err(|e| e.to_string())?;
-        Ok(Self { operations })
+        let mut u = Unstructured::new(bytes);
+        let steps = Vec::arbitrary(&mut u).map_err(|e| e.to_string())?;
+        Ok(Self { steps })
     }
 }
 
-struct IpcParamPool {
+// --- Value pool: results of earlier calls, reusable as parameters ---
+
+#[derive(Default)]
+struct Pool {
     bools: Vec<bool>,
     u32s: Vec<u32>,
     u64s: Vec<u64>,
@@ -304,219 +416,263 @@ struct IpcParamPool {
     hashes: Vec<Vec<u8>>,
 }
 
-impl IpcParamPool {
-    fn new() -> Self {
-        Self {
-            bools: Vec::new(),
-            u32s: Vec::new(),
-            u64s: Vec::new(),
-            i64s: Vec::new(),
-            bytes: Vec::new(),
-            hashes: Vec::new(),
-        }
+fn pick<T: Clone>(v: &[T], i: u16, default: T) -> T {
+    if v.is_empty() { default } else { v[i as usize % v.len()].clone() }
+}
+
+impl Pool {
+    fn bool(&self, p: &ParamSource<bool>) -> bool {
+        match p { ParamSource::Fuzzer(v) => *v, ParamSource::Pool(i) => pick(&self.bools, *i, false) }
+    }
+    fn u32(&self, p: &ParamSource<u32>) -> u32 {
+        match p { ParamSource::Fuzzer(v) => *v, ParamSource::Pool(i) => pick(&self.u32s, *i, 0) }
+    }
+    fn u64(&self, p: &ParamSource<u64>) -> u64 {
+        match p { ParamSource::Fuzzer(v) => *v, ParamSource::Pool(i) => pick(&self.u64s, *i, 0) }
+    }
+    fn i64(&self, p: &ParamSource<i64>) -> i64 {
+        match p { ParamSource::Fuzzer(v) => *v, ParamSource::Pool(i) => pick(&self.i64s, *i, 0) }
+    }
+    fn bytes(&self, p: &ParamSource<Vec<u8>>) -> Vec<u8> {
+        match p { ParamSource::Fuzzer(v) => v.clone(), ParamSource::Pool(i) => pick(&self.bytes, *i, vec![0; 32]) }
+    }
+    fn hash(&self, p: &ParamSource<Vec<u8>>) -> Vec<u8> {
+        match p { ParamSource::Fuzzer(v) => v.clone(), ParamSource::Pool(i) => pick(&self.hashes, *i, vec![0; 32]) }
+    }
+}
+
+// --- Scenario ---
+
+struct Connection {
+    mining: Mining,
+    threads: [Thread; 2],
+}
+
+async fn connect(socket_path: &str) -> Result<Connection, Box<dyn std::error::Error>> {
+    let stream = UnixStream::connect(socket_path).await?;
+    let (reader, writer) = stream.into_split();
+    let network = twoparty::VatNetwork::new(
+        reader.compat(),
+        writer.compat_write(),
+        rpc_twoparty_capnp::Side::Client,
+        Default::default(),
+    );
+    let mut rpc_system = RpcSystem::new(Box::new(network), None);
+    let init: init_capnp::init::Client = rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
+    tokio::task::spawn_local(rpc_system.map(|_| ()));
+
+    let construct = init.construct_request().send().promise.await?;
+    let thread_map = construct.get()?.get_thread_map()?;
+    let mut threads = Vec::new();
+    for name in ["fuzz0", "fuzz1"] {
+        let mut req = thread_map.make_thread_request();
+        req.get().set_name(name);
+        threads.push(req.send().promise.await?.get()?.get_result()?);
     }
 
-    fn add_bool(&mut self, value: bool) { self.bools.push(value); }
-    fn add_u64(&mut self, value: u64) { self.u64s.push(value); }
-    fn add_hash(&mut self, hash: Vec<u8>) { self.hashes.push(hash); }
-    fn add_bytes(&mut self, bytes: Vec<u8>) { self.bytes.push(bytes); }
-    fn add_fee_list(&mut self, fees: Vec<i64>) { self.i64s.extend(fees); }
-    fn add_sigop_list(&mut self, sigops: Vec<i64>) { self.i64s.extend(sigops); }
-
-    fn get_bool(&self, index: u16) -> bool {
-        if self.bools.is_empty() { return false; }
-        self.bools[index as usize % self.bools.len()]
-    }
-
-    fn get_u32(&self, index: u16) -> u32 {
-        if self.u32s.is_empty() { return 0; }
-        self.u32s[index as usize % self.u32s.len()]
-    }
-
-    fn get_u64(&self, index: u16) -> u64 {
-        if self.u64s.is_empty() { return 0; }
-        self.u64s[index as usize % self.u64s.len()]
-    }
-
-    fn get_bytes(&self, index: u16) -> Vec<u8> {
-        if self.bytes.is_empty() { return vec![0; 32]; }
-        self.bytes[index as usize % self.bytes.len()].clone()
-    }
-
-    fn resolve_bool(&self, param: &ParamSource<bool>) -> bool {
-        match param {
-            ParamSource::Fuzzer(value) => *value,
-            ParamSource::Pool(index) => self.get_bool(*index),
-        }
-    }
-
-    fn resolve_u32(&self, param: &ParamSource<u32>) -> u32 {
-        match param {
-            ParamSource::Fuzzer(value) => *value,
-            ParamSource::Pool(index) => self.get_u32(*index),
-        }
-    }
-
-    fn resolve_u64(&self, param: &ParamSource<u64>) -> u64 {
-        match param {
-            ParamSource::Fuzzer(value) => *value,
-            ParamSource::Pool(index) => self.get_u64(*index),
-        }
-    }
-
-    fn resolve_bytes(&self, param: &ParamSource<Vec<u8>>) -> Vec<u8> {
-        match param {
-            ParamSource::Fuzzer(value) => value.clone(),
-            ParamSource::Pool(index) => self.get_bytes(*index),
-        }
-    }
+    let mut req = init.make_mining_request();
+    context!(req, threads[0]);
+    let mining = req.send().promise.await?.get()?.get_result()?;
+    let threads: [Thread; 2] = threads.try_into().map_err(|_| "two threads")?;
+    Ok(Connection { mining, threads })
 }
 
 struct IpcMiningScenario {
     target: BitcoinCoreTarget,
-    param_pool: IpcParamPool,
     rt: tokio::runtime::Runtime,
-    client: BitcoinMiningClient,
+    local: tokio::task::LocalSet,
+    conn: Connection,
+}
+
+impl IpcMiningScenario {
+    /// Builds the call for one step, or None if it needs a template and there is none.
+    fn call(&self, step: &Step, pool: &Pool, templates: &[Template]) -> Option<Call> {
+        let m = self.conn.mining.clone();
+        let t = self.conn.threads[step.thread as usize].clone();
+        let tpl = || templates.get(step.slot as usize % templates.len().max(1)).cloned();
+        let call: Call = match &step.op {
+            Op::IsTestChain => Box::pin(async move { outcome(is_test_chain(m, t).await, "isTestChain") }),
+            Op::IsInitialBlockDownload => Box::pin(async move {
+                outcome(is_initial_block_download(m, t).await, "isInitialBlockDownload")
+            }),
+            Op::GetTip => Box::pin(async move { outcome(get_tip(m, t).await, "getTip") }),
+            Op::WaitTipChanged { tip, timeout } => {
+                let (tip, timeout) = (pool.hash(tip), *timeout);
+                Box::pin(timed(
+                    "waitTipChanged",
+                    timeout,
+                    Box::pin(async move { outcome(wait_tip_changed(m, t, tip, timeout).await, "waitTipChanged") }),
+                ))
+            }
+            Op::CreateNewBlock { use_mempool, block_reserved_weight } => {
+                let (u, w) = (pool.bool(use_mempool), pool.u64(block_reserved_weight));
+                Box::pin(async move { outcome(create_new_block(m, t, u, w).await, "createNewBlock") })
+            }
+            Op::CheckBlock { block_data, check_merkle_root, check_pow } => {
+                let (b, mr, pow) = (pool.bytes(block_data), pool.bool(check_merkle_root), pool.bool(check_pow));
+                Box::pin(async move { outcome(check_block(m, t, b, mr, pow).await, "checkBlock") })
+            }
+            Op::SubmitBlock { block_data } => {
+                let b = pool.bytes(block_data);
+                Box::pin(async move { outcome(submit_block(m, t, b).await, "submitBlock") })
+            }
+            Op::Interrupt => Box::pin(async move { outcome(interrupt(m).await, "interrupt") }),
+            Op::Destroy => {
+                let b = tpl()?;
+                Box::pin(async move { outcome(destroy(b, t).await, "destroy") })
+            }
+            Op::GetBlockHeader => {
+                let b = tpl()?;
+                Box::pin(async move { outcome(get_block_header(b, t).await, "getBlockHeader") })
+            }
+            Op::GetBlock => {
+                let b = tpl()?;
+                Box::pin(async move { outcome(get_block(b, t).await, "getBlock") })
+            }
+            Op::GetTxFees => {
+                let b = tpl()?;
+                Box::pin(async move { outcome(get_tx_fees(b, t).await, "getTxFees") })
+            }
+            Op::GetTxSigops => {
+                let b = tpl()?;
+                Box::pin(async move { outcome(get_tx_sigops(b, t).await, "getTxSigops") })
+            }
+            Op::GetCoinbaseTx => {
+                let b = tpl()?;
+                Box::pin(async move { outcome(get_coinbase_tx(b, t).await, "getCoinbaseTx") })
+            }
+            Op::GetCoinbaseMerklePath => {
+                let b = tpl()?;
+                Box::pin(async move { outcome(get_coinbase_merkle_path(b, t).await, "getCoinbaseMerklePath") })
+            }
+            Op::SubmitSolution { version, timestamp, nonce, coinbase } => {
+                let b = tpl()?;
+                let (v, ts, n, cb) = (pool.u32(version), pool.u32(timestamp), pool.u32(nonce), pool.bytes(coinbase));
+                Box::pin(async move { outcome(submit_solution(b, t, v, ts, n, cb).await, "submitSolution") })
+            }
+            Op::WaitNext { timeout, fee_threshold } => {
+                let b = tpl()?;
+                let (timeout, fee) = (*timeout, pool.i64(fee_threshold));
+                Box::pin(timed(
+                    "waitNext",
+                    timeout,
+                    Box::pin(async move { outcome(wait_next(b, t, timeout, fee).await, "waitNext") }),
+                ))
+            }
+            Op::InterruptWait => {
+                let b = tpl()?;
+                Box::pin(async move { outcome(interrupt_wait(b).await, "interruptWait") })
+            }
+            Op::DropTemplate | Op::Join => return None,
+        };
+        Some(call)
+    }
+}
+
+/// Records a call's outcome. Returns an error message if the scenario should fail.
+fn record(out: Outcome, pool: &mut Pool, templates: &mut Vec<Template>, slot: u8) -> Result<(), String> {
+    match out {
+        Outcome::Nothing => {}
+        Outcome::Bool(b) => pool.bools.push(b),
+        Outcome::Bytes(v) => pool.bytes.extend(v),
+        Outcome::I64s(v) => pool.i64s.extend(v),
+        Outcome::Tip(hash) => pool.hashes.push(hash),
+        Outcome::Template(t) => {
+            if templates.len() < MAX_TEMPLATES {
+                templates.push(t);
+            } else {
+                templates[slot as usize % MAX_TEMPLATES] = t;
+            }
+        }
+        Outcome::Late(msg) => return Err(msg),
+    }
+    Ok(())
 }
 
 impl<'a> Scenario<'a, TestCase> for IpcMiningScenario {
     fn new(args: &[String]) -> Result<Self, String> {
         let target = BitcoinCoreTarget::from_path_with_args(&args[1], &["-ipcbind=unix"])?;
-        let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let local = tokio::task::LocalSet::new();
         let socket_path = target.node.workdir().join("regtest").join("node.sock");
-
-        let client = rt.block_on(async {
-            let local = tokio::task::LocalSet::new();
-            local.run_until(async {
-                for _ in 0..50 {
+        let path = socket_path.to_str().ok_or("socket path")?.to_string();
+        let conn = local
+            .block_on(&rt, async {
+                let mut last_err = String::new();
+                for _ in 0..100 {
                     if socket_path.exists() {
-                        if let Ok(client) = BitcoinMiningClient::connect(socket_path.to_str().unwrap()).await {
-                            return Ok(client);
+                        match connect(&path).await {
+                            Ok(conn) => return Ok(conn),
+                            Err(e) => last_err = e.to_string(),
                         }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                BitcoinMiningClient::connect(socket_path.to_str().unwrap()).await
-            }).await
-        }).map_err(|e| format!("Failed to connect to IPC socket: {}", e))?;
-
-        Ok(Self {
-            target,
-            param_pool: IpcParamPool::new(),
-            rt,
-            client,
-        })
+                Err(format!("Failed to connect to IPC socket {path}: {last_err}"))
+            })?;
+        Ok(Self { target, rt, local, conn })
     }
 
     fn run(&mut self, input: TestCase) -> ScenarioResult {
-        self.rt.block_on(async {
-            let local = tokio::task::LocalSet::new();
-            local.run_until(async {
-                let client = &self.client;
-                let mut active_template: Option<BlockTemplateClient> = None;
+        let this = &*self;
+        let result: Result<(), String> = this.local.block_on(&this.rt, async {
+            let mut pool = Pool::default();
+            let mut templates: Vec<Template> = Vec::new();
+            let mut pending: Vec<(u8, tokio::task::JoinHandle<Outcome>)> = Vec::new();
 
-                for operation in input.operations {
-                    log::info!("Executing IPC operation: {:?}", operation);
-
-                    match operation {
-                        IpcOperation::IsTestChain => {
-                            if let Ok(result) = client.is_test_chain().await {
-                                self.param_pool.add_bool(result);
-                            }
-                        }
-                        IpcOperation::IsInitialBlockDownload => {
-                            if let Ok(result) = client.is_initial_block_download().await {
-                                self.param_pool.add_bool(result);
-                            }
-                        }
-                        IpcOperation::GetTip => {
-                            if let Ok(Some((height, hash))) = client.get_tip().await {
-                                self.param_pool.add_u64(height as u64);
-                                self.param_pool.add_hash(hash);
-                            }
-                        }
-                        IpcOperation::CreateNewBlock { use_mempool, block_reserved_weight } => {
-                            let use_mempool = self.param_pool.resolve_bool(&use_mempool);
-                            let weight = self.param_pool.resolve_u64(&block_reserved_weight);
-                            if let Ok(template) = client.create_new_block(use_mempool, weight).await {
-                                active_template = Some(template);
-                            }
-                        }
-                        IpcOperation::CheckBlock { block_data, check_merkle_root, check_pow } => {
-                            let block_data = self.param_pool.resolve_bytes(&block_data);
-                            let check_merkle = self.param_pool.resolve_bool(&check_merkle_root);
-                            let check_pow = self.param_pool.resolve_bool(&check_pow);
-                            if let Ok((is_valid, reason, debug)) = client.check_block(&block_data, check_merkle, check_pow).await {
-                                log::info!("Block check: valid={}, reason={}, debug={}", is_valid, reason, debug);
-                                self.param_pool.add_bool(is_valid);
-                            }
-                        }
-                        IpcOperation::GetBlockHeader => {
-                            if let Some(ref template) = active_template {
-                                if let Ok(header) = template.get_block_header().await {
-                                    self.param_pool.add_bytes(header);
-                                }
-                            }
-                        }
-                        IpcOperation::GetBlock => {
-                            if let Some(ref template) = active_template {
-                                if let Ok(block) = template.get_block().await {
-                                    self.param_pool.add_bytes(block);
-                                }
-                            }
-                        }
-                        IpcOperation::GetTxFees => {
-                            if let Some(ref template) = active_template {
-                                if let Ok(fees) = template.get_tx_fees().await {
-                                    self.param_pool.add_fee_list(fees);
-                                }
-                            }
-                        }
-                        IpcOperation::GetTxSigops => {
-                            if let Some(ref template) = active_template {
-                                if let Ok(sigops) = template.get_tx_sigops().await {
-                                    self.param_pool.add_sigop_list(sigops);
-                                }
-                            }
-                        }
-                        IpcOperation::GetCoinbaseTx => {
-                            if let Some(ref template) = active_template {
-                                if let Ok(parts) = template.get_coinbase_tx().await {
-                                    for part in parts {
-                                        self.param_pool.add_bytes(part);
-                                    }
-                                }
-                            }
-                        }
-                        IpcOperation::GetCoinbaseMerklePath => {
-                            if let Some(ref template) = active_template {
-                                if let Ok(path) = template.get_coinbase_merkle_path().await {
-                                    for hash in path {
-                                        self.param_pool.add_bytes(hash);
-                                    }
-                                }
-                            }
-                        }
-                        IpcOperation::SubmitSolution { version, timestamp, nonce, coinbase } => {
-                            if let Some(ref template) = active_template {
-                                let version = self.param_pool.resolve_u32(&version);
-                                let timestamp = self.param_pool.resolve_u32(&timestamp);
-                                let nonce = self.param_pool.resolve_u32(&nonce);
-                                let coinbase = self.param_pool.resolve_bytes(&coinbase);
-                                if let Ok(result) = template.submit_solution(version, timestamp, nonce, &coinbase).await {
-                                    self.param_pool.add_bool(result);
-                                }
-                            }
-                        }
+            async fn join(
+                pending: &mut Vec<(u8, tokio::task::JoinHandle<Outcome>)>,
+                pool: &mut Pool,
+                templates: &mut Vec<Template>,
+            ) -> Result<(), String> {
+                for (slot, handle) in pending.drain(..) {
+                    match tokio::time::timeout(CALL_LIMIT, handle).await {
+                        Err(_) => return Err(format!("background call still running {CALL_LIMIT:?} after join")),
+                        Ok(Err(e)) => return Err(format!("background call panicked: {e}")),
+                        Ok(Ok(out)) => record(out, pool, templates, slot)?,
                     }
                 }
-            }).await
+                Ok(())
+            }
+
+            for step in input.steps.iter().take(MAX_STEPS) {
+                log::info!("step: {step:?}");
+                match step.op {
+                    Op::Join => {
+                        join(&mut pending, &mut pool, &mut templates).await?;
+                        continue;
+                    }
+                    Op::DropTemplate => {
+                        if !templates.is_empty() {
+                            let i = step.slot as usize % templates.len();
+                            templates.remove(i);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                let Some(call) = this.call(step, &pool, &templates) else { continue };
+                if step.background {
+                    pending.push((step.slot, tokio::task::spawn_local(call)));
+                } else {
+                    match tokio::time::timeout(CALL_LIMIT, call).await {
+                        Err(_) => return Err(format!("{:?} still running after {CALL_LIMIT:?}", step.op)),
+                        Ok(out) => record(out, &mut pool, &mut templates, step.slot)?,
+                    }
+                }
+            }
+            join(&mut pending, &mut pool, &mut templates).await
         });
 
-        if let Err(e) = self.target.is_alive() {
-            return ScenarioResult::Fail(format!("Target died: {}", e));
+        if let Err(e) = result {
+            return ScenarioResult::Fail(e);
         }
-
+        if let Err(e) = self.target.is_alive() {
+            return ScenarioResult::Fail(format!("Target died: {e}"));
+        }
         ScenarioResult::Ok
     }
 }
