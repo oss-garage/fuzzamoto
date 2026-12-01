@@ -396,8 +396,70 @@ struct TestCase {
     steps: Vec<Step>,
 }
 
+/// Parses a hand-written step list from `IPC_MINING_STEPS`, for replaying a known
+/// sequence without crafting `arbitrary` bytes, e.g.
+/// `IPC_MINING_STEPS=CreateNewBlock,Destroy,GetBlock` or `WaitNext/0@1&,InterruptWait,Join`.
+/// Each item is `NAME[/SLOT][@THREAD][&]`: `&` runs it in the background. Parameters
+/// take fixed values (10 ms timeouts, default options, pool values otherwise).
+fn steps_from_env() -> Option<Result<Vec<Step>, String>> {
+    let spec = std::env::var("IPC_MINING_STEPS").ok()?;
+    let parse = |item: &str| -> Result<Step, String> {
+        let background = item.ends_with('&');
+        let item = item.trim_end_matches('&');
+        let (item, thread) = match item.split_once('@') {
+            Some((i, t)) => (i, t == "1"),
+            None => (item, false),
+        };
+        let (name, slot) = match item.split_once('/') {
+            Some((n, s)) => (n, s.parse::<u8>().map_err(|e| format!("{item}: {e}"))?),
+            None => (item, 0),
+        };
+        let t10 = Timeout::Millis(10);
+        let op = match name {
+            "IsTestChain" => Op::IsTestChain,
+            "IsInitialBlockDownload" => Op::IsInitialBlockDownload,
+            "GetTip" => Op::GetTip,
+            "WaitTipChanged" => Op::WaitTipChanged { tip: ParamSource::Pool(0), timeout: t10 },
+            "CreateNewBlock" => Op::CreateNewBlock {
+                use_mempool: ParamSource::Fuzzer(true),
+                block_reserved_weight: ParamSource::Fuzzer(8000),
+            },
+            "CheckBlock" => Op::CheckBlock {
+                block_data: ParamSource::Pool(0),
+                check_merkle_root: ParamSource::Fuzzer(true),
+                check_pow: ParamSource::Fuzzer(false),
+            },
+            "SubmitBlock" => Op::SubmitBlock { block_data: ParamSource::Pool(0) },
+            "Interrupt" => Op::Interrupt,
+            "Destroy" => Op::Destroy,
+            "GetBlockHeader" => Op::GetBlockHeader,
+            "GetBlock" => Op::GetBlock,
+            "GetTxFees" => Op::GetTxFees,
+            "GetTxSigops" => Op::GetTxSigops,
+            "GetCoinbaseTx" => Op::GetCoinbaseTx,
+            "GetCoinbaseMerklePath" => Op::GetCoinbaseMerklePath,
+            "SubmitSolution" => Op::SubmitSolution {
+                version: ParamSource::Pool(0),
+                timestamp: ParamSource::Pool(0),
+                nonce: ParamSource::Pool(0),
+                coinbase: ParamSource::Pool(0),
+            },
+            "WaitNext" => Op::WaitNext { timeout: t10, fee_threshold: ParamSource::Fuzzer(i64::MAX) },
+            "InterruptWait" => Op::InterruptWait,
+            "DropTemplate" => Op::DropTemplate,
+            "Join" => Op::Join,
+            _ => return Err(format!("unknown step {name}")),
+        };
+        Ok(Step { op, slot, thread, background })
+    };
+    Some(spec.split(',').map(|i| parse(i.trim())).collect())
+}
+
 impl ScenarioInput<'_> for TestCase {
     fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if let Some(steps) = steps_from_env() {
+            return Ok(Self { steps: steps? });
+        }
         let mut u = Unstructured::new(bytes);
         let steps = Vec::arbitrary(&mut u).map_err(|e| e.to_string())?;
         Ok(Self { steps })
