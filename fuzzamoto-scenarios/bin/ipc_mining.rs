@@ -378,7 +378,44 @@ async fn submit_solution(
     req.get().set_timestamp(timestamp);
     req.get().set_nonce(nonce);
     req.get().set_coinbase(&coinbase);
-    Ok(Outcome::Bool(req.send().promise.await?.get()?.get_result()))
+    let accepted = req.send().promise.await?.get()?.get_result();
+    if accepted {
+        // Counted by native replays to see how many inputs mine a block.
+        log::info!("submitSolution: block accepted");
+    }
+    Ok(Outcome::Bool(accepted))
+}
+
+/// submitSolution with any parameter the pool couldn't supply (None) fetched from the
+/// same template first, on the same thread: the coinbase via getCoinbaseTx, version
+/// and timestamp via getBlockHeader. So the fuzzer only has to line up a template and
+/// a submitSolution call to mine a block or reach the bitcoin#36515 race, not also a
+/// getCoinbaseTx/getBlockHeader before it.
+async fn submit_solution_filled(
+    b: Template,
+    t: Thread,
+    version: Option<u32>,
+    timestamp: Option<u32>,
+    nonce: u32,
+    coinbase: Option<Vec<u8>>,
+) -> Result<Outcome, capnp::Error> {
+    let (mut version, mut timestamp) = (version, timestamp);
+    if version.is_none() || timestamp.is_none() {
+        if let Outcome::Header(h) = get_block_header(b.clone(), t.clone()).await? {
+            if h.len() == 80 {
+                version = version.or(Some(u32::from_le_bytes(h[0..4].try_into().unwrap())));
+                timestamp = timestamp.or(Some(u32::from_le_bytes(h[68..72].try_into().unwrap())));
+            }
+        }
+    }
+    let coinbase = match coinbase {
+        Some(c) => c,
+        None => match get_coinbase_tx(b.clone(), t.clone()).await? {
+            Outcome::Coinbase(_, tx) => tx,
+            _ => return Ok(Outcome::Nothing),
+        },
+    };
+    submit_solution(b, t, version.unwrap_or(0), timestamp.unwrap_or(0), nonce, coinbase).await
 }
 
 async fn wait_next(
@@ -579,11 +616,20 @@ impl Pool {
         match p { ParamSource::Fuzzer(v) => v.clone(), ParamSource::Pool(i) => pick(&self.bytes, *i, vec![0; 32]) }
     }
     /// submitSolution's coinbase: a pool index picks a built coinbase when there is one.
-    fn coinbase(&self, p: &ParamSource<Vec<u8>>) -> Vec<u8> {
+    /// None when the coinbase pool is empty: submitSolution then fetches one itself.
+    fn coinbase(&self, p: &ParamSource<Vec<u8>>) -> Option<Vec<u8>> {
         match p {
-            ParamSource::Fuzzer(v) => v.clone(),
-            ParamSource::Pool(i) if !self.coinbases.is_empty() => pick(&self.coinbases, *i, Vec::new()),
-            ParamSource::Pool(i) => pick(&self.bytes, *i, vec![0; 32]),
+            ParamSource::Fuzzer(v) => Some(v.clone()),
+            ParamSource::Pool(_) if self.coinbases.is_empty() => None,
+            ParamSource::Pool(i) => Some(pick(&self.coinbases, *i, Vec::new())),
+        }
+    }
+    /// None when the u32 pool is empty: submitSolution then reads the header itself.
+    fn u32_or_fetch(&self, p: &ParamSource<u32>) -> Option<u32> {
+        match p {
+            ParamSource::Fuzzer(v) => Some(*v),
+            ParamSource::Pool(_) if self.u32s.is_empty() => None,
+            ParamSource::Pool(i) => Some(pick(&self.u32s, *i, 0)),
         }
     }
     fn hash(&self, p: &ParamSource<Vec<u8>>) -> Vec<u8> {
@@ -697,8 +743,9 @@ impl IpcMiningScenario {
             }
             Op::SubmitSolution { version, timestamp, nonce, coinbase } => {
                 let b = tpl()?;
-                let (v, ts, n, cb) = (pool.u32(version), pool.u32(timestamp), pool.u32(nonce), pool.coinbase(coinbase));
-                Box::pin(async move { outcome(submit_solution(b, t, v, ts, n, cb).await, "submitSolution") })
+                let (v, ts) = (pool.u32_or_fetch(version), pool.u32_or_fetch(timestamp));
+                let (n, cb) = (pool.u32(nonce), pool.coinbase(coinbase));
+                Box::pin(async move { outcome(submit_solution_filled(b, t, v, ts, n, cb).await, "submitSolution") })
             }
             Op::WaitNext { timeout, fee_threshold } => {
                 let b = tpl()?;
