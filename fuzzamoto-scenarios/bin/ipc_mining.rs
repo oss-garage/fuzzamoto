@@ -70,6 +70,10 @@ enum Outcome {
     Bytes(Vec<Vec<u8>>),
     I64s(Vec<i64>),
     Tip(Vec<u8>),
+    /// getBlockHeader result: the 80-byte header.
+    Header(Vec<u8>),
+    /// getCoinbaseTx result: its byte fields, and a serialized coinbase built from it.
+    Coinbase(Vec<Vec<u8>>, Vec<u8>),
     Template(Template),
     /// A wait took longer than its timeout allows.
     Late(String),
@@ -237,7 +241,7 @@ async fn get_block_header(b: Template, t: Thread) -> Result<Outcome, capnp::Erro
     let mut req = b.get_block_header_request();
     context!(req, t);
     let resp = req.send().promise.await?;
-    Ok(Outcome::Bytes(vec![resp.get()?.get_result()?.to_vec()]))
+    Ok(Outcome::Header(resp.get()?.get_result()?.to_vec()))
 }
 
 async fn get_block(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
@@ -261,17 +265,92 @@ async fn get_tx_sigops(b: Template, t: Thread) -> Result<Outcome, capnp::Error> 
     Ok(Outcome::I64s(resp.get()?.get_result()?.iter().collect()))
 }
 
-/// getCoinbaseTx returns a CoinbaseTx struct; its byte fields go into the value pool.
+fn compact_size(n: usize, out: &mut Vec<u8>) {
+    match n {
+        0..=252 => out.push(n as u8),
+        253..=0xffff => {
+            out.push(253);
+            out.extend((n as u16).to_le_bytes());
+        }
+        _ => {
+            out.push(254);
+            out.extend((n as u32).to_le_bytes());
+        }
+    }
+}
+
+/// Serializes a coinbase transaction from getCoinbaseTx's fields, the way a mining
+/// client would: one input (null prevout, scriptSig = prefix padded to the 2-byte
+/// minimum), an OP_TRUE output taking the remaining reward, then the required outputs
+/// (already serialized CTxOuts, e.g. the witness commitment), and the witness nonce
+/// as the input's witness when there is one. submitSolution only writes into the
+/// template once its coinbase deserializes, so without this it fails early and the
+/// bitcoin#36515 race (submitSolution writing the template while another thread reads
+/// it) is unreachable.
+fn build_coinbase(
+    version: u32,
+    sequence: u32,
+    script_sig_prefix: &[u8],
+    witness: &[u8],
+    reward: i64,
+    required_outputs: &[Vec<u8>],
+    lock_time: u32,
+) -> Vec<u8> {
+    let mut tx = Vec::new();
+    tx.extend(version.to_le_bytes());
+    let segwit = !witness.is_empty();
+    if segwit {
+        tx.extend([0x00, 0x01]);
+    }
+    compact_size(1, &mut tx);
+    tx.extend([0u8; 32]);
+    tx.extend(u32::MAX.to_le_bytes());
+    let mut script_sig = script_sig_prefix.to_vec();
+    while script_sig.len() < 2 {
+        script_sig.push(0x00);
+    }
+    compact_size(script_sig.len(), &mut tx);
+    tx.extend(&script_sig);
+    tx.extend(sequence.to_le_bytes());
+    compact_size(1 + required_outputs.len(), &mut tx);
+    tx.extend(reward.to_le_bytes());
+    tx.extend([0x01, 0x51]); // OP_TRUE
+    for out in required_outputs {
+        tx.extend(out);
+    }
+    if segwit {
+        compact_size(1, &mut tx);
+        compact_size(witness.len(), &mut tx);
+        tx.extend(witness);
+    }
+    tx.extend(lock_time.to_le_bytes());
+    tx
+}
+
+/// getCoinbaseTx returns a CoinbaseTx struct: its byte fields go into the byte pool,
+/// and a coinbase built from it into the coinbase pool used by submitSolution.
 async fn get_coinbase_tx(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
     let mut req = b.get_coinbase_tx_request();
     context!(req, t);
     let resp = req.send().promise.await?;
     let tx = resp.get()?.get_result()?;
-    let mut parts = vec![tx.get_script_sig_prefix()?.to_vec(), tx.get_witness()?.to_vec()];
+    let (prefix, witness) = (tx.get_script_sig_prefix()?.to_vec(), tx.get_witness()?.to_vec());
+    let mut required = Vec::new();
     for out in tx.get_required_outputs()?.iter() {
-        parts.push(out?.to_vec());
+        required.push(out?.to_vec());
     }
-    Ok(Outcome::Bytes(parts))
+    let coinbase = build_coinbase(
+        tx.get_version(),
+        tx.get_sequence(),
+        &prefix,
+        &witness,
+        tx.get_block_reward_remaining(),
+        &required,
+        tx.get_lock_time(),
+    );
+    let mut parts = vec![prefix, witness];
+    parts.extend(required);
+    Ok(Outcome::Coinbase(parts, coinbase))
 }
 
 async fn get_coinbase_merkle_path(b: Template, t: Thread) -> Result<Outcome, capnp::Error> {
@@ -440,7 +519,7 @@ fn steps_from_env() -> Option<Result<Vec<Step>, String>> {
             "GetCoinbaseMerklePath" => Op::GetCoinbaseMerklePath,
             "SubmitSolution" => Op::SubmitSolution {
                 version: ParamSource::Pool(0),
-                timestamp: ParamSource::Pool(0),
+                timestamp: ParamSource::Pool(1),
                 nonce: ParamSource::Pool(0),
                 coinbase: ParamSource::Pool(0),
             },
@@ -476,6 +555,7 @@ struct Pool {
     i64s: Vec<i64>,
     bytes: Vec<Vec<u8>>,
     hashes: Vec<Vec<u8>>,
+    coinbases: Vec<Vec<u8>>,
 }
 
 fn pick<T: Clone>(v: &[T], i: u16, default: T) -> T {
@@ -497,6 +577,14 @@ impl Pool {
     }
     fn bytes(&self, p: &ParamSource<Vec<u8>>) -> Vec<u8> {
         match p { ParamSource::Fuzzer(v) => v.clone(), ParamSource::Pool(i) => pick(&self.bytes, *i, vec![0; 32]) }
+    }
+    /// submitSolution's coinbase: a pool index picks a built coinbase when there is one.
+    fn coinbase(&self, p: &ParamSource<Vec<u8>>) -> Vec<u8> {
+        match p {
+            ParamSource::Fuzzer(v) => v.clone(),
+            ParamSource::Pool(i) if !self.coinbases.is_empty() => pick(&self.coinbases, *i, Vec::new()),
+            ParamSource::Pool(i) => pick(&self.bytes, *i, vec![0; 32]),
+        }
     }
     fn hash(&self, p: &ParamSource<Vec<u8>>) -> Vec<u8> {
         match p { ParamSource::Fuzzer(v) => v.clone(), ParamSource::Pool(i) => pick(&self.hashes, *i, vec![0; 32]) }
@@ -609,7 +697,7 @@ impl IpcMiningScenario {
             }
             Op::SubmitSolution { version, timestamp, nonce, coinbase } => {
                 let b = tpl()?;
-                let (v, ts, n, cb) = (pool.u32(version), pool.u32(timestamp), pool.u32(nonce), pool.bytes(coinbase));
+                let (v, ts, n, cb) = (pool.u32(version), pool.u32(timestamp), pool.u32(nonce), pool.coinbase(coinbase));
                 Box::pin(async move { outcome(submit_solution(b, t, v, ts, n, cb).await, "submitSolution") })
             }
             Op::WaitNext { timeout, fee_threshold } => {
@@ -639,6 +727,19 @@ fn record(out: Outcome, pool: &mut Pool, templates: &mut Vec<Template>, slot: u8
         Outcome::Bytes(v) => pool.bytes.extend(v),
         Outcome::I64s(v) => pool.i64s.extend(v),
         Outcome::Tip(hash) => pool.hashes.push(hash),
+        Outcome::Header(h) => {
+            // Version and timestamp, so pool-sourced submitSolution parameters can
+            // form a valid block (regtest proof of work passes for ~half of nonces).
+            if h.len() == 80 {
+                pool.u32s.push(u32::from_le_bytes(h[0..4].try_into().unwrap()));
+                pool.u32s.push(u32::from_le_bytes(h[68..72].try_into().unwrap()));
+            }
+            pool.bytes.push(h);
+        }
+        Outcome::Coinbase(parts, tx) => {
+            pool.bytes.extend(parts);
+            pool.coinbases.push(tx);
+        }
         Outcome::Template(t) => {
             if templates.len() < MAX_TEMPLATES {
                 templates.push(t);
