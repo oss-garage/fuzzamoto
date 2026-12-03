@@ -179,14 +179,16 @@ async fn create_new_block(
     m: Mining,
     t: Thread,
     use_mempool: bool,
-    block_reserved_weight: u64,
+    block_reserved_weight: Option<u64>,
 ) -> Result<Outcome, capnp::Error> {
     let mut req = m.create_new_block_request();
     context!(req, t);
     {
         let mut o = req.get().init_options();
         o.set_use_mempool(use_mempool);
-        o.set_block_reserved_weight(block_reserved_weight);
+        if let Some(w) = block_reserved_weight {
+            o.set_block_reserved_weight(w);
+        }
         o.set_coinbase_output_max_additional_sigops(400);
     }
     // cooldown = true waits until IBD ends, which on this regtest chain (no block in the
@@ -442,6 +444,30 @@ async fn interrupt_wait(b: Template) -> Result<Outcome, capnp::Error> {
 
 // --- Input ---
 
+/// createNewBlock's block_reserved_weight. Bitcoin Core rejects values outside
+/// [2000, 4000000], so a raw u64 almost never gives a template: in the asan2 campaign
+/// (2026-12-02) only 7% of inputs ever had one, and every template op was skipped in
+/// the rest. Two of three choices give a valid value; Raw keeps the error paths.
+#[derive(Arbitrary, Debug, Clone, Copy)]
+enum ReservedWeight {
+    /// Leave the option unset (schema default, 8000).
+    Default,
+    /// Mapped into [2000, 4000000].
+    Valid(u32),
+    /// Any value, usually rejected.
+    Raw(u64),
+}
+
+impl ReservedWeight {
+    fn value(self) -> Option<u64> {
+        match self {
+            ReservedWeight::Default => None,
+            ReservedWeight::Valid(v) => Some(2000 + u64::from(v) % (4_000_000 - 2000 + 1)),
+            ReservedWeight::Raw(v) => Some(v),
+        }
+    }
+}
+
 #[derive(Arbitrary, Debug)]
 enum ParamSource<T> {
     Fuzzer(T),
@@ -459,7 +485,7 @@ enum Op {
     },
     CreateNewBlock {
         use_mempool: ParamSource<bool>,
-        block_reserved_weight: ParamSource<u64>,
+        block_reserved_weight: ReservedWeight,
     },
     CheckBlock {
         block_data: ParamSource<Vec<u8>>,
@@ -479,10 +505,23 @@ enum Op {
     GetTxSigops,
     GetCoinbaseTx,
     GetCoinbaseMerklePath,
+    /// submitSolution as a miner would make it: the template's own version and
+    /// timestamp (from its header) and a coinbase built from its getCoinbaseTx fields,
+    /// so only the nonce decides whether it's a valid block (regtest proof of work
+    /// passes for about half of nonces).
     SubmitSolution {
+        nonce: u32,
+    },
+    /// submitSolution with fuzzer- or pool-chosen version, timestamp and coinbase
+    /// bytes, for the deserialization and validation paths. A separate op because with
+    /// those choices inside SubmitSolution, AFL kept almost only inputs with random
+    /// coinbases and timestamps (new parse/validation coverage) and no input in the
+    /// asan2 campaign mined a block (log.md 2026-12-02).
+    SubmitSolutionRaw {
         version: ParamSource<u32>,
         timestamp: ParamSource<u32>,
         nonce: ParamSource<u32>,
+        /// Pool: a coinbase built for some template (possibly another one).
         coinbase: ParamSource<Vec<u8>>,
     },
     WaitNext {
@@ -495,6 +534,27 @@ enum Op {
     DropTemplate,
     /// Wait for all background calls.
     Join,
+}
+
+impl Op {
+    /// Template ops are skipped when there is no template.
+    fn needs_template(&self) -> bool {
+        matches!(
+            self,
+            Op::Destroy
+                | Op::GetBlockHeader
+                | Op::GetBlock
+                | Op::GetTxFees
+                | Op::GetTxSigops
+                | Op::GetCoinbaseTx
+                | Op::GetCoinbaseMerklePath
+                | Op::SubmitSolution { .. }
+                | Op::SubmitSolutionRaw { .. }
+                | Op::WaitNext { .. }
+                | Op::InterruptWait
+                | Op::DropTemplate
+        )
+    }
 }
 
 #[derive(Arbitrary, Debug)]
@@ -538,7 +598,7 @@ fn steps_from_env() -> Option<Result<Vec<Step>, String>> {
             "WaitTipChanged" => Op::WaitTipChanged { tip: ParamSource::Pool(0), timeout: t10 },
             "CreateNewBlock" => Op::CreateNewBlock {
                 use_mempool: ParamSource::Fuzzer(true),
-                block_reserved_weight: ParamSource::Fuzzer(8000),
+                block_reserved_weight: ReservedWeight::Default,
             },
             "CheckBlock" => Op::CheckBlock {
                 block_data: ParamSource::Pool(0),
@@ -554,11 +614,12 @@ fn steps_from_env() -> Option<Result<Vec<Step>, String>> {
             "GetTxSigops" => Op::GetTxSigops,
             "GetCoinbaseTx" => Op::GetCoinbaseTx,
             "GetCoinbaseMerklePath" => Op::GetCoinbaseMerklePath,
-            "SubmitSolution" => Op::SubmitSolution {
+            "SubmitSolution" => Op::SubmitSolution { nonce: 0 },
+            "SubmitSolutionRaw" => Op::SubmitSolutionRaw {
                 version: ParamSource::Pool(0),
                 timestamp: ParamSource::Pool(1),
                 nonce: ParamSource::Pool(0),
-                coinbase: ParamSource::Pool(0),
+                coinbase: ParamSource::Fuzzer(vec![0; 32]),
             },
             "WaitNext" => Op::WaitNext { timeout: t10, fee_threshold: ParamSource::Fuzzer(i64::MAX) },
             "InterruptWait" => Op::InterruptWait,
@@ -588,7 +649,6 @@ impl ScenarioInput<'_> for TestCase {
 struct Pool {
     bools: Vec<bool>,
     u32s: Vec<u32>,
-    u64s: Vec<u64>,
     i64s: Vec<i64>,
     bytes: Vec<Vec<u8>>,
     hashes: Vec<Vec<u8>>,
@@ -606,9 +666,6 @@ impl Pool {
     fn u32(&self, p: &ParamSource<u32>) -> u32 {
         match p { ParamSource::Fuzzer(v) => *v, ParamSource::Pool(i) => pick(&self.u32s, *i, 0) }
     }
-    fn u64(&self, p: &ParamSource<u64>) -> u64 {
-        match p { ParamSource::Fuzzer(v) => *v, ParamSource::Pool(i) => pick(&self.u64s, *i, 0) }
-    }
     fn i64(&self, p: &ParamSource<i64>) -> i64 {
         match p { ParamSource::Fuzzer(v) => *v, ParamSource::Pool(i) => pick(&self.i64s, *i, 0) }
     }
@@ -616,20 +673,19 @@ impl Pool {
         match p { ParamSource::Fuzzer(v) => v.clone(), ParamSource::Pool(i) => pick(&self.bytes, *i, vec![0; 32]) }
     }
     /// submitSolution's coinbase: a pool index picks a built coinbase when there is one.
-    /// None when the coinbase pool is empty: submitSolution then fetches one itself.
-    fn coinbase(&self, p: &ParamSource<Vec<u8>>) -> Option<Vec<u8>> {
-        match p {
-            ParamSource::Fuzzer(v) => Some(v.clone()),
-            ParamSource::Pool(_) if self.coinbases.is_empty() => None,
-            ParamSource::Pool(i) => Some(pick(&self.coinbases, *i, Vec::new())),
-        }
-    }
     /// None when the u32 pool is empty: submitSolution then reads the header itself.
     fn u32_or_fetch(&self, p: &ParamSource<u32>) -> Option<u32> {
         match p {
             ParamSource::Fuzzer(v) => Some(*v),
             ParamSource::Pool(_) if self.u32s.is_empty() => None,
             ParamSource::Pool(i) => Some(pick(&self.u32s, *i, 0)),
+        }
+    }
+    /// SubmitSolutionRaw's coinbase: fuzzer bytes, or a built coinbase from the pool.
+    fn coinbase(&self, p: &ParamSource<Vec<u8>>) -> Vec<u8> {
+        match p {
+            ParamSource::Fuzzer(v) => v.clone(),
+            ParamSource::Pool(i) => pick(&self.coinbases, *i, Vec::new()),
         }
     }
     fn hash(&self, p: &ParamSource<Vec<u8>>) -> Vec<u8> {
@@ -701,7 +757,7 @@ impl IpcMiningScenario {
                 ))
             }
             Op::CreateNewBlock { use_mempool, block_reserved_weight } => {
-                let (u, w) = (pool.bool(use_mempool), pool.u64(block_reserved_weight));
+                let (u, w) = (pool.bool(use_mempool), block_reserved_weight.value());
                 Box::pin(async move { outcome(create_new_block(m, t, u, w).await, "createNewBlock") })
             }
             Op::CheckBlock { block_data, check_merkle_root, check_pow } => {
@@ -741,10 +797,15 @@ impl IpcMiningScenario {
                 let b = tpl()?;
                 Box::pin(async move { outcome(get_coinbase_merkle_path(b, t).await, "getCoinbaseMerklePath") })
             }
-            Op::SubmitSolution { version, timestamp, nonce, coinbase } => {
+            Op::SubmitSolution { nonce } => {
+                let b = tpl()?;
+                let n = *nonce;
+                Box::pin(async move { outcome(submit_solution_filled(b, t, None, None, n, None).await, "submitSolution") })
+            }
+            Op::SubmitSolutionRaw { version, timestamp, nonce, coinbase } => {
                 let b = tpl()?;
                 let (v, ts) = (pool.u32_or_fetch(version), pool.u32_or_fetch(timestamp));
-                let (n, cb) = (pool.u32(nonce), pool.coinbase(coinbase));
+                let (n, cb) = (pool.u32(nonce), Some(pool.coinbase(coinbase)));
                 Box::pin(async move { outcome(submit_solution_filled(b, t, v, ts, n, cb).await, "submitSolution") })
             }
             Op::WaitNext { timeout, fee_threshold } => {
@@ -850,6 +911,14 @@ impl<'a> Scenario<'a, TestCase> for IpcMiningScenario {
 
             for step in input.steps.iter().take(MAX_STEPS) {
                 log::info!("step: {step:?}");
+                // A template from a background createNewBlock/waitNext is only recorded
+                // when its call is joined. If this step needs a template and none is
+                // recorded yet, join the pending calls first, so the step isn't skipped
+                // (in asan2, 255 of 267 sampled createNewBlock calls were background ones
+                // whose templates no later step could use).
+                if step.op.needs_template() && templates.is_empty() && !pending.is_empty() {
+                    join(&mut pending, &mut pool, &mut templates).await?;
+                }
                 match step.op {
                     Op::Join => {
                         join(&mut pending, &mut pool, &mut templates).await?;
