@@ -24,6 +24,8 @@ jobs:
       uses: Swatinem/rust-cache@v2
     - name: Install nyx dependencies
       run: sudo apt update && sudo apt install -y libgtk-3-dev pax-utils python3-msgpack python3-jinja2 libcapstone-dev
+    - name: Install capnp
+      run: sudo apt install -y capnproto libcapnp-dev
     - name: Install taplo
       run: curl -fsSL https://github.com/tamasfe/taplo/releases/latest/download/taplo-linux-x86_64.gz | gzip -d - | install -m 755 /dev/stdin /usr/local/bin/taplo
     - name: Run taplo

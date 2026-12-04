@@ -156,4 +156,7 @@ ENV LD=lld-${LLVM_V}
 # the Nyx build inside of target/
 RUN git config --global --add safe.directory /fuzzamoto
 
+# capnp for the ipc-mining scenario schemas (fuzzamoto-scenarios/build.rs)
+RUN apt-get update && apt-get install -y capnproto libcapnp-dev
+
 COPY ./ci /ci
