@@ -102,7 +102,9 @@ RUN cd bitcoin/ && cmake -B build_fuzz \
       -DAPPEND_CPPFLAGS="-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION" \
       -DAPPEND_LDFLAGS="-fuse-ld=lld-${LLVM_V}"
 
-RUN cmake --build bitcoin/build_fuzz -j$(nproc) --target bitcoind
+# ipc-mining needs bitcoin-node, named bitcoind so its share dir can run it
+RUN cmake --build bitcoin/build_fuzz -j$(nproc) --target bitcoind bitcoin-node && \
+    mkdir bitcoin/build_fuzz/ipc && cp bitcoin/build_fuzz/bin/bitcoin-node bitcoin/build_fuzz/ipc/bitcoind
 
 ENV CC=clang-${LLVM_V}
 ENV CXX=clang++-${LLVM_V}
@@ -136,14 +138,22 @@ WORKDIR /fuzzamoto/fuzzamoto-scenarios
 COPY ./fuzzamoto-scenarios/Cargo.toml .
 COPY ./fuzzamoto-scenarios/bin/ bin/
 COPY ./fuzzamoto-scenarios/rpcs.txt .
+COPY ./fuzzamoto-scenarios/build.rs .
+COPY ./fuzzamoto-scenarios/schema/ schema/
 
 WORKDIR /fuzzamoto
 COPY ./Cargo.toml .
 RUN mkdir .cargo && cargo vendor > .cargo/config
 
+# capnp for the ipc-mining scenario schemas (fuzzamoto-scenarios/build.rs)
+RUN apt-get update && apt-get install -y capnproto libcapnp-dev
+
 ENV BITCOIND_PATH=/bitcoin/build_fuzz/bin/bitcoind
 RUN cargo build --package fuzzamoto-scenarios --package fuzzamoto-cli \
   --verbose --features "fuzzamoto/fuzz,fuzzamoto-scenarios/fuzz" --release
+# Build ipc-mining again so its coverage map fits bitcoin-node
+RUN BITCOIND_PATH=/bitcoin/build_fuzz/ipc/bitcoind cargo build --package fuzzamoto-scenarios \
+  --bin scenario-ipc-mining --verbose --features "fuzzamoto/fuzz,fuzzamoto-scenarios/fuzz" --release
 
 # Build the crash handler
 #   -D_GNU_SOURCE & -ldl for `#include <dlfcn.h>`
@@ -159,11 +169,13 @@ WORKDIR /
 RUN for scenario in /fuzzamoto/target/release/scenario-*; do \
       if [ -f "$scenario" ] && [ -x "$scenario" ]; then \
       scenario_name=$(basename $scenario); \
+      bitcoind=$BITCOIND_PATH; \
+      if [ "$scenario_name" = scenario-ipc-mining ]; then bitcoind=/bitcoin/build_fuzz/ipc/bitcoind; fi; \
       export SCENARIO_NYX_DIR="/tmp/fuzzamoto_${scenario_name}"; \
       /fuzzamoto/target/release/fuzzamoto-cli init \
         --sharedir $SCENARIO_NYX_DIR \
         --crash-handler ./fuzzamoto/libnyx_crash_handler.so \
-        --bitcoind $BITCOIND_PATH \
+        --bitcoind $bitcoind \
         --scenario $scenario \
         --nyx-dir /AFLplusplus/nyx_mode \
         --rpc-path ./fuzzamoto/fuzzamoto-scenarios/rpcs.txt; \

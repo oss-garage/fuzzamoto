@@ -34,3 +34,9 @@ crate. For example:
   generic scenario for testing Bitcoin full nodes through the p2p interface.
   Primarily meant to be fuzzed using `fuzzamoto-libafl` (custom fuzzer for
   [Fuzzamoto IR](./ir.md)).
+* [`IpcMiningScenario`](https://github.com/oss-garage/fuzzamoto/tree/master/fuzzamoto-scenarios/bin/ipc_mining.rs):
+  tests Bitcoin Core's IPC Mining interface (`-ipcbind=unix`, needs a
+  `bitcoin-node` binary). It receives a sequence of Mining and `BlockTemplate`
+  calls (using [`Arbitrary`](https://github.com/rust-fuzz/arbitrary)), made
+  from two client threads with some left running in the background, and fails
+  if the node crashes or a call takes much longer than its timeout.
