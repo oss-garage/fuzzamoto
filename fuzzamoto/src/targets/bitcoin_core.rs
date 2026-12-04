@@ -88,7 +88,10 @@ impl BitcoinCoreTarget {
 
     /// Like `TargetNode::from_path`, with extra bitcoind arguments, e.g. `-ipcbind=unix` for
     /// scenarios that talk to the node over IPC (needs a `bitcoin-node` binary).
-    pub fn from_path_with_args(exe_path: &str, extra_args: &[&'static str]) -> Result<Self, String> {
+    pub fn from_path_with_args(
+        exe_path: &str,
+        extra_args: &[&'static str],
+    ) -> Result<Self, String> {
         let mut config = Self::base_config();
         config.args.extend_from_slice(extra_args);
 
@@ -106,16 +109,7 @@ impl BitcoinCoreTarget {
 /// Transport-independent implementation for `BitcoinCoreTarget`
 impl TargetNode for BitcoinCoreTarget {
     fn from_path(exe_path: &str) -> Result<Self, String> {
-        let config = Self::base_config();
-
-        let node = Node::with_conf(exe_path, &config)
-            .map_err(|e| format!("Failed to start node: {e:?}"))?;
-
-        Ok(Self {
-            node,
-            listeners: Vec::new(),
-            time: u64::MAX,
-        })
+        Self::from_path_with_args(exe_path, &[])
     }
 
     fn set_mocktime(&mut self, time: u64) -> Result<(), String> {
