@@ -29,6 +29,17 @@ oracle_consensus = []
 # Compile for inflation bug detection
 oracle_inflation = []
 
+# Build the ipc-mining scenario. Its build script compiles the Bitcoin Core IPC
+# schemas, which needs the capnp tool and libcapnp-dev installed.
+ipc = [
+  "dep:capnp",
+  "dep:capnp-rpc",
+  "dep:capnpc",
+  "dep:futures",
+  "dep:tokio",
+  "dep:tokio-util",
+]
+
 [lints]
 workspace = true
 
@@ -47,6 +58,15 @@ arbitrary = { version = "1.4.1", features = ["derive"] }
 hex = "0.4.3"
 base64 = "0.22.1"
 postcard = { version = "1.1.1", features = ["alloc"], default-features = false }
+
+capnp = { version = "0.21", optional = true }
+capnp-rpc = { version = "0.21", optional = true }
+tokio = { version = "1.0", features = ["full"], optional = true }
+futures = { version = "0.3", optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+
+[build-dependencies]
+capnpc = { version = "0.21", optional = true }
 
 [[bin]]
 name = "scenario-generic"
@@ -75,3 +95,8 @@ path = "bin/rpc_generic.rs"
 [[bin]]
 name = "scenario-ir"
 path = "bin/ir.rs"
+
+[[bin]]
+name = "scenario-ipc-mining"
+path = "bin/ipc_mining.rs"
+required-features = ["ipc"]
