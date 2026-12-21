@@ -24,6 +24,8 @@ jobs:
       uses: Swatinem/rust-cache@v2
     - name: Install nyx dependencies
       run: sudo apt update && sudo apt install -y libgtk-3-dev pax-utils python3-msgpack python3-jinja2 libcapstone-dev
+    - name: Install capnp (for fuzzamoto-scenarios' ipc feature)
+      run: sudo apt install -y capnproto libcapnp-dev
     - name: Install taplo
       run: curl -fsSL https://github.com/tamasfe/taplo/releases/latest/download/taplo-linux-x86_64.gz | gzip -d - | install -m 755 /dev/stdin /usr/local/bin/taplo
     - name: Run taplo
@@ -35,4 +37,4 @@ jobs:
     - name: Run test for all features
       run: cargo hack test --workspace --each-feature
     - name: Run cargo clippy
-      run: cargo clippy # maybe --no-deps? should add it if we see problems in the future
+      run: cargo clippy --features fuzzamoto-scenarios/ipc # maybe --no-deps? should add it if we see problems in the future
