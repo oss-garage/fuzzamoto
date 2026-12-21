@@ -167,7 +167,7 @@ components, but rather a complement to it.</em></p>
 <tr><td align="left"><a href="https://github.com/bitcoin/bitcoin">Bitcoin Core</a></td><td align="left"><a href="https://github.com/bitcoin/bitcoin/issues/32173">assertion failure in <code>CheckBlockIndex</code></a></td><td align="left"><code>rpc-generic</code></td></tr>
 <tr><td align="left"><a href="https://github.com/bitcoin/bitcoin/pull/30277">Bitcoin Core PR#30277</a></td><td align="left"><a href="https://github.com/bitcoin/bitcoin/pull/30277#issuecomment-2992101654">Remotely reachable assertion failure in <code>Miniketch::Deserialize</code></a></td><td align="left"><code>ir</code></td></tr>
 <tr><td align="left"><a href="https://github.com/bitcoin/bitcoin/pull/28676">Bitcoin Core PR#28676</a></td><td align="left"><a href="https://github.com/bitcoin/bitcoin/pull/28676#issuecomment-3016809091">Assertion failure in <code>CTxMemPool::check()</code></a></td><td align="left"><code>ir</code></td></tr>
-<tr><td align="left"><a href="https://github.com/bitcoin/bitcoin">Bitcoin Core</a></td><td align="left"><a href="https://github.com/bitcoin/bitcoin/issues/33341">uncaught exception in IPC interface</a></td><td align="left"><code>ipc-mining</code> (<a href="https://github.com/marcofleon/fuzzamoto/tree/ipc-mining">*</a>)</td></tr>
+<tr><td align="left"><a href="https://github.com/bitcoin/bitcoin">Bitcoin Core</a></td><td align="left"><a href="https://github.com/bitcoin/bitcoin/issues/33341">uncaught exception in IPC interface</a></td><td align="left"><code>ipc-mining</code></td></tr>
 <tr><td align="left"><a href="https://github.com/btcsuite/btcd">btcd</a></td><td align="left"><a href="https://gist.github.com/dergoegge/b123d7feb183f7c19754da2ff87dc1f6">bloom filters; panic: integer divide by zero</a></td><td align="left"><code>ir</code></td></tr>
 <tr><td align="left"><a href="https://github.com/btcsuite/btcd">btcd</a></td><td align="left"><a href="https://gist.github.com/dergoegge/b1e75e07e4525b8a1ce7c11a7cd6b585">addrv2; panic: invalid memory address or nil pointer dereference</a></td><td align="left"><code>ir</code></td></tr>
 <tr><td align="left"><a href="https://github.com/btcsuite/btcd">btcd</a></td><td align="left"><a href="https://gist.github.com/dergoegge/2f19a438f69f0f9b5cb64986c8239b16">infinite wait in getdata handling</a></td><td align="left"><code>ir</code></td></tr>
@@ -280,6 +280,16 @@ against the target.</li>
 generic scenario for testing Bitcoin full nodes through the p2p interface.
 Primarily meant to be fuzzed using <code>fuzzamoto-libafl</code> (custom fuzzer for
 <a href="design/./ir.html">Fuzzamoto IR</a>).</li>
+<li><a href="https://github.com/oss-garage/fuzzamoto/tree/master/fuzzamoto-scenarios/bin/ipc_mining.rs"><code>IpcMiningScenario</code></a>:
+tests Bitcoin Core's IPC Mining interface (<code>-ipcbind=unix</code>, needs a
+<code>bitcoin-node</code> binary). It receives a sequence of <code>Mining</code> and <code>BlockTemplate</code>
+calls (using <a href="https://github.com/rust-fuzz/arbitrary"><code>Arbitrary</code></a>), made
+from two client threads with some left running in the background, and fails
+if the node crashes or a call takes much longer than its timeout. It is only
+built with the <code>fuzzamoto-scenarios/ipc</code> feature, which needs <code>capnproto</code>
+and <code>libcapnp-dev</code> installed. The AFL++ image (<code>Dockerfile</code>) builds and runs
+it; the coverage image (<code>Dockerfile.coverage</code>) does not support it, as it
+only has <code>bitcoind</code>, which doesn't accept <code>-ipcbind</code>.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="fuzzamoto-intermediate-representation"><a class="header" href="#fuzzamoto-intermediate-representation">Fuzzamoto Intermediate Representation</a></h1>
 <p>At a high level, generic p2p testcases represent a sequence of actions
