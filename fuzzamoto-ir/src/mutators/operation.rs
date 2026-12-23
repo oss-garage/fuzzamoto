@@ -16,6 +16,10 @@ use bitcoin::{NetworkKind, PrivateKey};
 /// Two more keys than consensus allows (`MAX_PUBKEYS_PER_MULTISIG`), to also reach the failure.
 const MAX_ENCODED_MULTISIG_KEYS: usize = 22;
 
+/// Cap `OperationMutator`'s sketch capacity so normal campaigns don't grow sketches into the
+/// multi-second decoding range reserved for `ErlayExpensiveSketchGenerator`.
+const MAX_MUTATED_SKETCH_CAPACITY: u32 = 256;
+
 fn random_private_key<R: RngCore>(rng: &mut R) -> [u8; 32] {
     loop {
         let key: [u8; 32] = rng.r#gen();
@@ -403,6 +407,62 @@ impl<R: RngCore, M: OperationByteMutator> Mutator<R> for OperationMutator<M> {
                 }
                 Operation::SendHeaderChain { count, time_step }
             }
+            Operation::AddShortIdToReconSet(short_id) => Operation::AddShortIdToReconSet(
+                *[
+                    0,
+                    1,
+                    u32::MAX,
+                    short_id.wrapping_add(1),
+                    crate::reconciliation::random_short_id(rng),
+                ]
+                .choose(rng)
+                .unwrap(),
+            ),
+            Operation::BuildReconSketch {
+                target_salt,
+                first_syndrome,
+                capacity,
+            } => {
+                let mut first_syndrome = *first_syndrome;
+                let mut capacity = *capacity;
+                if rng.gen_bool(0.5) {
+                    capacity = (*[
+                        0,
+                        1,
+                        capacity.saturating_sub(1),
+                        capacity.saturating_add(1),
+                        capacity.saturating_mul(2),
+                    ]
+                    .choose(rng)
+                    .unwrap())
+                    .min(MAX_MUTATED_SKETCH_CAPACITY);
+                } else {
+                    first_syndrome = *[
+                        0,
+                        capacity,
+                        first_syndrome.saturating_add(1),
+                        rng.gen_range(0..64),
+                    ]
+                    .choose(rng)
+                    .unwrap();
+                }
+                Operation::BuildReconSketch {
+                    target_salt: *target_salt,
+                    first_syndrome,
+                    capacity,
+                }
+            }
+            Operation::BuildReconcilDiff {
+                target_salt,
+                result,
+            } => Operation::BuildReconcilDiff {
+                target_salt: *target_salt,
+                result: *[0, 1, 2, u8::MAX]
+                    .iter()
+                    .filter(|r| *r != result)
+                    .choose(rng)
+                    .unwrap(),
+            },
             op => op.clone(),
         };
 
